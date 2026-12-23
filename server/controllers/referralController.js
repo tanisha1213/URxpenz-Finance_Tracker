@@ -1,7 +1,8 @@
 import User from '../models/User.js';
 import {
   getUserReferralData,
-  findReferrerByCode
+  findReferrerByCodeAsync,
+  syncUserReferralCodeToDb
 } from '../utils/referralStore.js';
 
 /**
@@ -14,7 +15,10 @@ export const getMyReferralStats = async (req, res) => {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
-    const referralData = getUserReferralData(user._id, user.name, user.email);
+    const referralData = getUserReferralData(user._id, user.name, user.email, user);
+    if (!user.referralCode && referralData?.referralCode) {
+      await syncUserReferralCodeToDb(user._id, referralData.referralCode);
+    }
 
     return res.status(200).json({
       success: true,
@@ -38,7 +42,7 @@ export const validateReferralCode = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Referral code is required' });
     }
 
-    const referrer = findReferrerByCode(code);
+    const referrer = await findReferrerByCodeAsync(code);
     if (!referrer) {
       return res.status(404).json({
         success: false,

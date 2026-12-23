@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { supabase } from '../config/supabase.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -100,8 +101,9 @@ export const generateCode = (userId = '', name = '', email = '') => {
 
 /**
  * Get or initialize referral data for a given user
+ * Optionally merges persistent fields from Supabase `users` row (`dbUser`)
  */
-export const getUserReferralData = (userId, userName = '', userEmail = '') => {
+export const getUserReferralData = (userId, userName = '', userEmail = '', dbUser = null) => {
   if (!userId) {
     return {
       referralCode: 'URXPENZ-PROMO',
@@ -116,17 +118,32 @@ export const getUserReferralData = (userId, userName = '', userEmail = '') => {
   const store = readStore();
   let userRef = store[userId];
 
+  const dbCode = dbUser?.referralCode && !dbUser.referralCode.startsWith('XP-') ? dbUser.referralCode : null;
+  const dbCount = typeof dbUser?.referralCount === 'number' ? dbUser.referralCount : null;
+  const dbFriends = Array.isArray(dbUser?.friendsReferred) ? dbUser.friendsReferred : null;
+
+  const effectiveCount = dbCount !== null ? dbCount : (userRef?.referralCount || 0);
+  const effectiveFriends = dbFriends !== null ? dbFriends : (userRef?.friendsReferred || []);
+  const effectiveBonus = typeof dbUser?.hasReferralBonus === 'boolean'
+    ? dbUser.hasReferralBonus
+    : (userRef?.hasReferralBonus || false);
+
   // If user has no referral code OR has legacy "XP-" code, regenerate with new initials format
-  if (!userRef || !userRef.referralCode || userRef.referralCode.startsWith('XP-')) {
-    const code = generateCode(userId, userName, userEmail);
+  if (dbCode || !userRef || !userRef.referralCode || userRef.referralCode.startsWith('XP-') || dbCount !== null) {
+    const code = dbCode || (userRef?.referralCode && !userRef.referralCode.startsWith('XP-')
+      ? userRef.referralCode
+      : generateCode(userId, userName || dbUser?.name, userEmail || dbUser?.email));
+
     userRef = {
       ...(userRef || {}),
       referralCode: code,
-      referralCount: userRef?.referralCount || 0,
-      discountPercent: Math.min((userRef?.referralCount || 0) * 5, 25),
+      referralCount: effectiveCount,
+      discountPercent: Math.min(effectiveCount * 5, 25),
       maxReferrals: 5,
-      friendsReferred: userRef?.friendsReferred || [],
-      hasReferralBonus: userRef?.hasReferralBonus || false,
+      friendsReferred: effectiveFriends,
+      hasReferralBonus: effectiveBonus,
+      lastDiscountUsed: dbUser?.lastDiscountUsed ?? userRef?.lastDiscountUsed ?? 0,
+      lastDiscountUsedAt: dbUser?.lastDiscountUsedAt ?? userRef?.lastDiscountUsedAt ?? null,
       updatedAt: new Date().toISOString()
     };
     store[userId] = userRef;
@@ -138,6 +155,21 @@ export const getUserReferralData = (userId, userName = '', userEmail = '') => {
   }
 
   return userRef;
+};
+
+/**
+ * Persist generated referralCode to Supabase if missing (best-effort)
+ */
+export const syncUserReferralCodeToDb = async (userId, referralCode) => {
+  if (!userId || !referralCode) return;
+  try {
+    await supabase
+      .from('users')
+      .update({ referralCode })
+      .eq('id', userId);
+  } catch (err) {
+    // Ignored if column does not exist yet
+  }
 };
 
 /**
@@ -177,6 +209,54 @@ export const findReferrerByCode = (code) => {
   }
 
   return null;
+};
+
+/**
+ * Async lookup checking Supabase users first so referrals survive serverless cold starts
+ */
+export const findReferrerByCodeAsync = async (code) => {
+  if (!code || typeof code !== 'string') return null;
+  const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  const normalizedNoHyphen = normalized.replace(/-/g, '');
+
+  try {
+    // 1. Direct lookup if referralCode column is populated
+    const { data: exactUsers, error: exactErr } = await supabase
+      .from('users')
+      .select('*')
+      .ilike('referralCode', normalized)
+      .limit(1);
+
+    if (!exactErr && exactUsers && exactUsers.length > 0) {
+      const row = exactUsers[0];
+      const refData = getUserReferralData(row.id, row.name, row.email, row);
+      return { userId: row.id, ...refData };
+    }
+  } catch (err) {
+    // Column might not exist yet; continue to deterministic scan
+  }
+
+  try {
+    // 2. Deterministic scan for users whose referralCode column isn't populated yet
+    const { data: allUsers, error: listErr } = await supabase
+      .from('users')
+      .select('id, name, email');
+
+    if (!listErr && Array.isArray(allUsers)) {
+      for (const row of allUsers) {
+        const computed = generateCode(row.id, row.name, row.email).toUpperCase();
+        if (computed === normalized || computed.replace(/-/g, '') === normalizedNoHyphen) {
+          const refData = getUserReferralData(row.id, row.name, row.email);
+          await syncUserReferralCodeToDb(row.id, computed);
+          return { userId: row.id, ...refData };
+        }
+      }
+    }
+  } catch (err) {
+    // Fall back to local store
+  }
+
+  return findReferrerByCode(code);
 };
 
 /**
@@ -239,6 +319,67 @@ export const recordReferralSignup = ({ referrerId, newUserId, newUserName, newUs
 };
 
 /**
+ * Async version that loads & persists referral credit in Supabase `users` table
+ */
+export const recordReferralSignupAsync = async ({ referrerId, newUserId, newUserName, newUserEmail }) => {
+  if (!referrerId || !newUserId || referrerId === newUserId) return null;
+
+  const isRealUserId = !String(referrerId).startsWith('referrer_');
+  if (isRealUserId) {
+    try {
+      const { data: dbReferrer, error } = await supabase
+        .from('users')
+        .select('*')
+        .eq('id', referrerId)
+        .single();
+      if (!error && dbReferrer) {
+        getUserReferralData(referrerId, dbReferrer.name, dbReferrer.email, dbReferrer);
+      }
+    } catch (err) {
+      // ignore
+    }
+  }
+
+  const updatedReferrer = recordReferralSignup({
+    referrerId,
+    newUserId,
+    newUserName,
+    newUserEmail
+  });
+
+  if (isRealUserId && updatedReferrer) {
+    try {
+      await supabase
+        .from('users')
+        .update({
+          referralCode: updatedReferrer.referralCode,
+          referralCount: updatedReferrer.referralCount,
+          friendsReferred: updatedReferrer.friendsReferred
+        })
+        .eq('id', referrerId);
+    } catch (err) {
+      // Ignored if migration SQL hasn't been run yet
+    }
+  }
+
+  try {
+    const newRef = getUserReferralData(newUserId, newUserName, newUserEmail);
+    await supabase
+      .from('users')
+      .update({
+        referralCode: newRef.referralCode,
+        hasReferralBonus: true,
+        referredBy: referrerId
+      })
+      .eq('id', newUserId);
+  } catch (err) {
+    // Ignored if column missing
+  }
+
+  return updatedReferrer;
+};
+
+/**
  * Consume referral discount when the user uses it to purchase / upgrade a plan
  * (One-time next-purchase discount)
  */
@@ -262,4 +403,45 @@ export const consumeReferralDiscount = (userId) => {
 
   writeStore(store);
   return store[userId];
+};
+
+/**
+ * Async version that resets referral discount in both store and Supabase
+ */
+export const consumeReferralDiscountAsync = async (userId) => {
+  if (!userId) return null;
+
+  let previousDiscount = 0;
+  try {
+    const { data: dbUser, error } = await supabase
+      .from('users')
+      .select('*')
+      .eq('id', userId)
+      .single();
+    if (!error && dbUser) {
+      const hydrated = getUserReferralData(userId, dbUser.name, dbUser.email, dbUser);
+      previousDiscount = hydrated?.discountPercent || 0;
+    }
+  } catch (err) {
+    // ignore
+  }
+
+  const consumed = consumeReferralDiscount(userId);
+  const usedDiscount = consumed?.lastDiscountUsed || previousDiscount;
+  const usedAt = consumed?.lastDiscountUsedAt || new Date().toISOString();
+
+  try {
+    await supabase
+      .from('users')
+      .update({
+        referralCount: 0,
+        lastDiscountUsed: usedDiscount,
+        lastDiscountUsedAt: usedAt
+      })
+      .eq('id', userId);
+  } catch (err) {
+    // Ignored if column missing
+  }
+
+  return consumed;
 };

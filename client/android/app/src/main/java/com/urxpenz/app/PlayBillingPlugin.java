@@ -27,6 +27,8 @@ public class PlayBillingPlugin extends Plugin implements PurchasesUpdatedListene
     private BillingClient billingClient;
     private PluginCall pendingPurchaseCall;
     private String pendingProductId;
+    private String pendingAppliedOfferId;
+    private String pendingFormattedPrice;
 
     private synchronized void ensureConnected(Runnable onReady, java.util.function.Consumer<String> onError) {
         if (billingClient == null) {
@@ -67,6 +69,7 @@ public class PlayBillingPlugin extends Plugin implements PurchasesUpdatedListene
     @PluginMethod
     public void purchaseSubscription(PluginCall call) {
         String productId = call.getString("productId");
+        String requestedOfferId = call.getString("offerId");
         if (productId == null || productId.trim().isEmpty()) {
             call.reject("Missing productId");
             return;
@@ -85,6 +88,11 @@ public class PlayBillingPlugin extends Plugin implements PurchasesUpdatedListene
 
         pendingPurchaseCall = call;
         pendingProductId = productId.trim();
+        pendingAppliedOfferId = null;
+        pendingFormattedPrice = null;
+        final String targetOfferId = (requestedOfferId != null && !requestedOfferId.trim().isEmpty())
+            ? requestedOfferId.trim()
+            : null;
 
         ensureConnected(() -> {
             QueryProductDetailsParams.Product product = QueryProductDetailsParams.Product.newBuilder()
@@ -117,7 +125,35 @@ public class PlayBillingPlugin extends Plugin implements PurchasesUpdatedListene
                     return;
                 }
 
-                String offerToken = offers.get(0).getOfferToken();
+                ProductDetails.SubscriptionOfferDetails selectedOffer = null;
+                if (targetOfferId != null) {
+                    for (ProductDetails.SubscriptionOfferDetails offer : offers) {
+                        if (offer.getOfferId() != null && targetOfferId.equalsIgnoreCase(offer.getOfferId().trim())) {
+                            selectedOffer = offer;
+                            break;
+                        }
+                    }
+                }
+                if (selectedOffer == null) {
+                    for (ProductDetails.SubscriptionOfferDetails offer : offers) {
+                        if (offer.getOfferId() == null || offer.getOfferId().isEmpty()) {
+                            selectedOffer = offer;
+                            break;
+                        }
+                    }
+                    if (selectedOffer == null) {
+                        selectedOffer = offers.get(0);
+                    }
+                }
+
+                pendingAppliedOfferId = selectedOffer.getOfferId();
+                if (selectedOffer.getPricingPhases() != null
+                        && selectedOffer.getPricingPhases().getPricingPhaseList() != null
+                        && !selectedOffer.getPricingPhases().getPricingPhaseList().isEmpty()) {
+                    pendingFormattedPrice = selectedOffer.getPricingPhases().getPricingPhaseList().get(0).getFormattedPrice();
+                }
+
+                String offerToken = selectedOffer.getOfferToken();
                 BillingFlowParams.ProductDetailsParams productDetailsParams =
                     BillingFlowParams.ProductDetailsParams.newBuilder()
                         .setProductDetails(details)
@@ -203,10 +239,13 @@ public class PlayBillingPlugin extends Plugin implements PurchasesUpdatedListene
 
     private void resolvePendingPurchase(Purchase purchase) {
         PluginCall call = pendingPurchaseCall;
+        JSObject result = toPurchaseJSObject(purchase);
         pendingPurchaseCall = null;
         pendingProductId = null;
+        pendingAppliedOfferId = null;
+        pendingFormattedPrice = null;
         if (call != null) {
-            call.resolve(toPurchaseJSObject(purchase));
+            call.resolve(result);
         }
     }
 
@@ -214,6 +253,8 @@ public class PlayBillingPlugin extends Plugin implements PurchasesUpdatedListene
         PluginCall call = pendingPurchaseCall;
         pendingPurchaseCall = null;
         pendingProductId = null;
+        pendingAppliedOfferId = null;
+        pendingFormattedPrice = null;
         if (call != null) {
             call.reject(message);
         }
@@ -226,6 +267,8 @@ public class PlayBillingPlugin extends Plugin implements PurchasesUpdatedListene
         obj.put("packageName", getContext().getPackageName());
         obj.put("purchaseTime", p.getPurchaseTime());
         obj.put("purchaseState", p.getPurchaseState());
+        obj.put("appliedOfferId", pendingAppliedOfferId != null ? pendingAppliedOfferId : "");
+        obj.put("formattedPrice", pendingFormattedPrice != null ? pendingFormattedPrice : "");
         List<String> products = p.getProducts();
         obj.put("productId", (products != null && !products.isEmpty()) ? products.get(0) : (pendingProductId != null ? pendingProductId : ""));
         return obj;

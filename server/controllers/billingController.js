@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import User from '../models/User.js';
 import { getUserSubscription, SUBSCRIPTION_PLANS, BASIC_TIER_LIMITS } from '../utils/subscriptionHelper.js';
 import { saveStoredSubscription } from '../utils/subscriptionStore.js';
-import { getUserReferralData, consumeReferralDiscount } from '../utils/referralStore.js';
+import { getUserReferralData, consumeReferralDiscountAsync } from '../utils/referralStore.js';
 import { supabase } from '../config/supabase.js';
 
 /**
@@ -16,7 +16,7 @@ export const getSubscriptionStatus = async (req, res) => {
     }
 
     const subscription = getUserSubscription(user);
-    const referral = getUserReferralData(req.userId, user.name);
+    const referral = getUserReferralData(req.userId, user.name, user.email, user);
 
     return res.status(200).json({
       success: true,
@@ -51,7 +51,8 @@ export const createRazorpayOrder = async (req, res) => {
       });
     }
 
-    const referral = getUserReferralData(req.userId);
+    const dbUser = await User.findById(req.userId);
+    const referral = getUserReferralData(req.userId, dbUser?.name, dbUser?.email, dbUser);
     const discountPercent = referral?.discountPercent || 0; // 0, 5, 10, 15, 20, 25
     const originalPrice = plan.price;
     const discountAmount = discountPercent > 0 ? Math.round((originalPrice * discountPercent) / 100) : 0;
@@ -195,8 +196,9 @@ export const verifyRazorpayPayment = async (req, res) => {
 
     const subscription = getUserSubscription(user);
     // Consume one-time referral discount upon purchase
-    consumeReferralDiscount(req.userId);
-    const referral = getUserReferralData(req.userId, user.name);
+    await consumeReferralDiscountAsync(req.userId);
+    const updatedUser = await User.findById(req.userId);
+    const referral = getUserReferralData(req.userId, updatedUser?.name || user.name, updatedUser?.email || user.email, updatedUser);
 
     return res.status(200).json({
       success: true,
@@ -310,7 +312,7 @@ const getGooglePlayAccessToken = async () => {
  */
 export const verifyGooglePlayPurchase = async (req, res) => {
   try {
-    const { planId, productId, purchaseToken, packageName } = req.body;
+    const { planId, productId, purchaseToken, packageName, appliedOfferId } = req.body;
     const plan = SUBSCRIPTION_PLANS[planId];
 
     if (!plan || !purchaseToken) {
@@ -361,8 +363,13 @@ export const verifyGooglePlayPurchase = async (req, res) => {
     }
 
     const subscription = await activateProSubscription(req.userId, plan.id, expiryTime);
+    const playOfferId = lineItem?.offerDetails?.offerId || appliedOfferId || null;
+    if (playOfferId && String(playOfferId).toLowerCase().startsWith('referral-')) {
+      await consumeReferralDiscountAsync(req.userId);
+    }
+
     const user = await User.findById(req.userId);
-    const referral = getUserReferralData(req.userId, user?.name);
+    const referral = getUserReferralData(req.userId, user?.name, user?.email, user);
 
     return res.status(200).json({
       success: true,

@@ -16,8 +16,9 @@ import { saveUserSettings } from '../utils/userSettings.js';
 import { saveStoredSubscription } from '../utils/subscriptionStore.js';
 import {
   getUserReferralData,
-  findReferrerByCode,
-  recordReferralSignup
+  findReferrerByCodeAsync,
+  recordReferralSignupAsync,
+  syncUserReferralCodeToDb
 } from '../utils/referralStore.js';
 
 const generateToken = (id) => {
@@ -29,7 +30,7 @@ const generateToken = (id) => {
 };
 
 const sanitizeUser = (user) => {
-  const referral = getUserReferralData(user._id, user.name);
+  const referral = getUserReferralData(user._id, user.name, user.email, user);
   return {
     id: user._id,
     name: user.name,
@@ -74,7 +75,7 @@ export const signup = async (req, res) => {
     let referrer = null;
     let trialDays = 60; // standard trial
     if (referralCode?.trim()) {
-      referrer = findReferrerByCode(referralCode.trim());
+      referrer = await findReferrerByCodeAsync(referralCode.trim());
       if (!referrer) {
         return res.status(400).json({
           success: false,
@@ -113,11 +114,12 @@ export const signup = async (req, res) => {
     });
 
     // Ensure referral profile is initialized for the new user
-    getUserReferralData(user._id, user.name);
+    const newRefProfile = getUserReferralData(user._id, user.name, user.email, user);
+    await syncUserReferralCodeToDb(user._id, newRefProfile.referralCode);
 
     // If referred, credit the referrer with +5% discount and record the referral
     if (referrer) {
-      recordReferralSignup({
+      await recordReferralSignupAsync({
         referrerId: referrer.userId,
         newUserId: user._id,
         newUserName: user.name,

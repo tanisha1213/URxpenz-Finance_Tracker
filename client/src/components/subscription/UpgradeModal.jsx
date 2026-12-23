@@ -107,8 +107,10 @@ export default function UpgradeModal() {
     if (isNative) {
       setLoading(true);
       try {
+        const referralOfferId = discountPercent > 0 ? `referral-${discountPercent}` : undefined;
         const purchase = await PlayBilling.purchaseSubscription({
-          productId: selectedPlan.playStoreId
+          productId: selectedPlan.playStoreId,
+          ...(referralOfferId ? { offerId: referralOfferId } : {})
         });
         setStep('processing');
         setProcessingStatus('Verifying your Google Play subscription...');
@@ -117,14 +119,18 @@ export default function UpgradeModal() {
           productId: purchase.productId || selectedPlan.playStoreId,
           purchaseToken: purchase.purchaseToken,
           orderId: purchase.orderId,
-          packageName: purchase.packageName
+          packageName: purchase.packageName,
+          appliedOfferId: purchase.appliedOfferId || null
         });
         await refreshSubscription();
+        const usedReferralOffer = Boolean(purchase.appliedOfferId && String(purchase.appliedOfferId).toLowerCase().startsWith('referral-'));
         setSuccessReceipt({
           receiptId: purchase.orderId || `GPA_${Date.now().toString(36).toUpperCase()}`,
           planName: selectedPlan.name,
-          amount: finalPrice,
-          method: 'Google Play Billing',
+          amount: usedReferralOffer ? finalPrice : selectedPlan.price,
+          method: usedReferralOffer
+            ? `Google Play Billing (${discountPercent}% Referral Discount)`
+            : 'Google Play Billing',
           timestamp: new Date().toLocaleString('en-IN')
         });
         setStep('success');
