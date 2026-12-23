@@ -2,9 +2,15 @@ import API from './api'
 import {
   isOnline,
   enqueueOfflineTransaction,
+  enqueueOfflineMutation,
   cacheTransactions,
-  getCachedTransactions
+  getCachedTransactions,
+  applyTransactionDeltaToLocalCache,
+  getStoredArray,
+  setStoredArray
 } from './offlineSyncService'
+
+const CACHE_KEY = 'xpenz_cached_transactions'
 
 export const getTransactions = async (params) => {
   if (!isOnline()) {
@@ -26,7 +32,6 @@ export const getTransactions = async (params) => {
     }
     return response
   } catch (error) {
-    // If network connection dropped mid-request, gracefully fall back to cache
     if (!error.response || !isOnline()) {
       const cached = getCachedTransactions()
       return {
@@ -59,7 +64,6 @@ export const createTransaction = async (data) => {
     const response = await API.post('/transactions', data)
     return response
   } catch (error) {
-    // If request failed due to loss of network connection, enqueue offline instead of throwing
     if (!error.response || !isOnline()) {
       const offlineTx = enqueueOfflineTransaction(data)
       return {
@@ -75,6 +79,86 @@ export const createTransaction = async (data) => {
   }
 }
 
-export const updateTransaction = (id, data) => API.put(`/transactions/${id}`, data)
-export const deleteTransaction = (id) => API.delete(`/transactions/${id}`)
+const applyOfflineUpdateTransaction = (id, data) => {
+  const cached = getStoredArray(CACHE_KEY)
+  const existing = cached.find((t) => String(t._id || t.id) === String(id))
+  if (existing) {
+    applyTransactionDeltaToLocalCache(existing, null, -1)
+  }
+  const updatedTx = {
+    ...(existing || { _id: id, id }),
+    ...data,
+    amount: data.amount !== undefined ? Number(data.amount) : (existing?.amount || 0),
+    isOfflinePending: true
+  }
+  applyTransactionDeltaToLocalCache(updatedTx, updatedTx, 1)
 
+  const nextList = existing
+    ? cached.map((t) => (String(t._id || t.id) === String(id) ? updatedTx : t))
+    : [updatedTx, ...cached]
+  setStoredArray(CACHE_KEY, nextList)
+
+  enqueueOfflineMutation({
+    method: 'put',
+    url: `/transactions/${id}`,
+    data,
+    entity: 'transaction',
+    action: 'update',
+    targetId: id,
+    localRecord: updatedTx
+  })
+
+  return {
+    data: {
+      success: true,
+      offline: true,
+      data: updatedTx,
+      message: 'Updated offline. Changes will sync when internet is available.'
+    }
+  }
+}
+
+const applyOfflineDeleteTransaction = (id) => {
+  const cached = getStoredArray(CACHE_KEY)
+  const existing = cached.find((t) => String(t._id || t.id) === String(id))
+  if (existing) {
+    applyTransactionDeltaToLocalCache(existing, existing, -1)
+  }
+  setStoredArray(CACHE_KEY, cached.filter((t) => String(t._id || t.id) !== String(id)))
+
+  enqueueOfflineMutation({
+    method: 'delete',
+    url: `/transactions/${id}`,
+    entity: 'transaction',
+    action: 'delete',
+    targetId: id
+  })
+
+  return {
+    data: {
+      success: true,
+      offline: true,
+      message: 'Deleted offline. Deletion will sync when internet is available.'
+    }
+  }
+}
+
+export const updateTransaction = async (id, data) => {
+  if (!isOnline()) return applyOfflineUpdateTransaction(id, data)
+  try {
+    return await API.put(`/transactions/${id}`, data)
+  } catch (error) {
+    if (!error.response || !isOnline()) return applyOfflineUpdateTransaction(id, data)
+    throw error
+  }
+}
+
+export const deleteTransaction = async (id) => {
+  if (!isOnline()) return applyOfflineDeleteTransaction(id)
+  try {
+    return await API.delete(`/transactions/${id}`)
+  } catch (error) {
+    if (!error.response || !isOnline()) return applyOfflineDeleteTransaction(id)
+    throw error
+  }
+}

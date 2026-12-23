@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import API from '../services/api';
+import { isOnline, enqueueOfflineMutation, getCachedBudget, setStoredObject } from '../services/offlineSyncService';
 
 /**
  * Custom hook to manage customizable daily budget alert time
@@ -41,8 +42,39 @@ export function useDailyAlertSettings(initialTime = '20:00', isPro = false, onUp
       setIsError(false);
       setStatusMessage('');
 
-      const res = await API.patch('/budget/alert-time', { dailyAlertTime: timeToSave });
-      const msg = res.data?.message || `Daily alert time saved (${timeToSave})`;
+      let msg = `Daily alert time saved (${timeToSave})`;
+      if (!isOnline()) {
+        const cachedBudget = getCachedBudget() || {};
+        setStoredObject('xpenz_cached_budget', { ...cachedBudget, dailyAlertTime: timeToSave });
+        enqueueOfflineMutation({
+          method: 'patch',
+          url: '/budget/alert-time',
+          data: { dailyAlertTime: timeToSave },
+          entity: 'budget',
+          action: 'update'
+        });
+        msg = `Daily alert time saved offline (${timeToSave}). Will sync when online.`;
+      } else {
+        try {
+          const res = await API.patch('/budget/alert-time', { dailyAlertTime: timeToSave });
+          msg = res.data?.message || msg;
+        } catch (netErr) {
+          if (!netErr.response || !isOnline()) {
+            const cachedBudget = getCachedBudget() || {};
+            setStoredObject('xpenz_cached_budget', { ...cachedBudget, dailyAlertTime: timeToSave });
+            enqueueOfflineMutation({
+              method: 'patch',
+              url: '/budget/alert-time',
+              data: { dailyAlertTime: timeToSave },
+              entity: 'budget',
+              action: 'update'
+            });
+            msg = `Daily alert time saved offline (${timeToSave}). Will sync when online.`;
+          } else {
+            throw netErr;
+          }
+        }
+      }
       setStatusMessage(msg);
       setTimeout(() => setStatusMessage(''), 4000);
 

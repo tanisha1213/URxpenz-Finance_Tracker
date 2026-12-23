@@ -1,23 +1,27 @@
 import API from './api'
 
 const QUEUE_STORAGE_KEY = 'xpenz_offline_queue'
+const MUTATION_QUEUE_KEY = 'xpenz_offline_mutations'
+const TEMP_ID_MAP_KEY = 'xpenz_offline_id_map'
 const CACHE_STORAGE_KEY = 'xpenz_cached_transactions'
 const ACCOUNTS_CACHE_KEY = 'xpenz_cached_accounts'
 const SUMMARY_CACHE_KEY = 'xpenz_cached_summary'
+const BUDGET_CACHE_KEY = 'xpenz_cached_budget'
 
-// Helper to safely parse JSON from localStorage
-const getStoredArray = (key) => {
+// Helper to safely parse JSON array from localStorage
+export const getStoredArray = (key) => {
   try {
     const raw = localStorage.getItem(key)
-    return raw ? JSON.parse(raw) : []
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed : []
   } catch (err) {
     console.warn(`Error reading ${key} from storage:`, err)
     return []
   }
 }
 
-// Helper to safely write JSON to localStorage
-const setStoredArray = (key, data) => {
+// Helper to safely write JSON array/object to localStorage
+export const setStoredArray = (key, data) => {
   try {
     localStorage.setItem(key, JSON.stringify(data))
   } catch (err) {
@@ -25,27 +29,110 @@ const setStoredArray = (key, data) => {
   }
 }
 
-export const getCachedAccounts = () => {
-  return getStoredArray(ACCOUNTS_CACHE_KEY)
-}
-
-export const getCachedSummary = () => {
+export const getStoredObject = (key) => {
   try {
-    const raw = localStorage.getItem(SUMMARY_CACHE_KEY)
-    return raw ? JSON.parse(raw) : null
+    const raw = localStorage.getItem(key)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
   } catch (err) {
+    console.warn(`Error reading ${key} from storage:`, err)
     return null
   }
 }
 
+export const setStoredObject = (key, obj) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(obj))
+  } catch (err) {
+    console.warn(`Error writing ${key} to storage:`, err)
+  }
+}
+
 /**
- * Apply an income, expense, or transfer transaction delta immediately to locally cached
- * account balances and dashboard summary so users see updated amounts right away offline or optimistically.
+ * Check if the browser currently has network connectivity
  */
-export const applyTransactionDeltaToLocalCache = (txData, syntheticTx = null) => {
-  if (!txData) return null
-  const amount = Number(txData.amount) || 0
-  if (amount <= 0) return getCachedSummary()
+export const isOnline = () => {
+  return typeof navigator !== 'undefined' ? navigator.onLine : true
+}
+
+export const getCachedAccounts = () => getStoredArray(ACCOUNTS_CACHE_KEY)
+
+export const getCachedSummary = () => getStoredObject(SUMMARY_CACHE_KEY)
+
+export const getCachedBudget = () => getStoredObject(BUDGET_CACHE_KEY)
+
+/**
+ * Get current list of pending offline transactions + mutations
+ */
+export const getOfflineQueue = () => {
+  const legacyTxs = getStoredArray(QUEUE_STORAGE_KEY)
+  const mutations = getStoredArray(MUTATION_QUEUE_KEY)
+  return [...legacyTxs, ...mutations]
+}
+
+const emitQueueUpdated = (item = null) => {
+  if (typeof window === 'undefined') return
+  const count = getOfflineQueue().length
+  window.dispatchEvent(
+    new CustomEvent('xpenz-offline-queue-updated', {
+      detail: { count, item }
+    })
+  )
+}
+
+/**
+ * Save recent transactions to local cache for offline browsing
+ */
+export const cacheTransactions = (transactions) => {
+  if (!Array.isArray(transactions)) return
+  // Preserve unsynced offline items at the top until they sync
+  const pendingMutations = getStoredArray(MUTATION_QUEUE_KEY).filter((m) => m.entity === 'transaction' && m.action === 'create' && m.localRecord)
+  const pendingLegacy = getStoredArray(QUEUE_STORAGE_KEY)
+  const existingPendingIds = new Set([
+    ...pendingLegacy.map((q) => q.tempId),
+    ...pendingMutations.map((m) => m.tempId)
+  ])
+  const existingCached = getStoredArray(CACHE_STORAGE_KEY).filter((c) => existingPendingIds.has(c._id || c.id))
+  const merged = [...existingCached, ...transactions.filter((t) => !existingPendingIds.has(t._id || t.id))]
+  setStoredArray(CACHE_STORAGE_KEY, merged.slice(0, 150))
+}
+
+/**
+ * Retrieve cached transactions combined with pending offline transactions
+ */
+export const getCachedTransactions = () => {
+  const cached = getStoredArray(CACHE_STORAGE_KEY)
+  const legacyQueue = getStoredArray(QUEUE_STORAGE_KEY)
+
+  const pendingLegacyTxs = legacyQueue.map((item) => ({
+    _id: item.tempId,
+    id: item.tempId,
+    title: item.data.title || 'Untitled Expense',
+    amount: Number(item.data.amount) || 0,
+    type: item.data.type || 'expense',
+    category: item.data.category || 'Other',
+    paymentMethod: item.data.paymentMethod || 'cash',
+    accountId: item.data.accountId,
+    toAccountId: item.data.toAccountId,
+    transactionDate: item.data.transactionDate || new Date().toISOString(),
+    description: item.data.description || '',
+    isOfflinePending: true,
+    createdAt: item.createdAt || new Date().toISOString()
+  }))
+
+  return [...pendingLegacyTxs, ...cached.filter((c) => !legacyQueue.some((q) => q.tempId === c._id))]
+}
+
+/**
+ * Apply (sign = 1) or revert (sign = -1) a transaction delta across locally cached
+ * account balances and dashboard summary so balances reflect immediately offline or optimistically.
+ */
+export const applyTransactionDeltaToLocalCache = (txData, syntheticTx = null, sign = 1) => {
+  if (!txData) return getCachedSummary()
+  const rawAmount = Number(txData.amount) || 0
+  if (rawAmount <= 0) return getCachedSummary()
+  const amount = rawAmount * sign
 
   const type = txData.type || 'expense'
   const method = txData.paymentMethod || 'cash'
@@ -122,10 +209,10 @@ export const applyTransactionDeltaToLocalCache = (txData, syntheticTx = null) =>
     }
 
     if (type === 'income') {
-      nextSummary.totalIncome = (Number(nextSummary.totalIncome) || 0) + amount
+      nextSummary.totalIncome = Math.max(0, (Number(nextSummary.totalIncome) || 0) + amount)
       nextSummary.savings = (Number(nextSummary.totalIncome) || 0) - (Number(nextSummary.totalExpense) || 0)
     } else if (type === 'expense') {
-      nextSummary.totalExpense = (Number(nextSummary.totalExpense) || 0) + amount
+      nextSummary.totalExpense = Math.max(0, (Number(nextSummary.totalExpense) || 0) + amount)
       nextSummary.savings = (Number(nextSummary.totalIncome) || 0) - (Number(nextSummary.totalExpense) || 0)
       if (Number(nextSummary.monthlyBudget) > 0) {
         nextSummary.budgetRemaining = Number(nextSummary.monthlyBudget) - Number(nextSummary.totalExpense)
@@ -139,7 +226,7 @@ export const applyTransactionDeltaToLocalCache = (txData, syntheticTx = null) =>
         txDate.getDate() === now.getDate()
 
       if (isToday && Number(nextSummary.dailyBudget) > 0) {
-        nextSummary.todaySpent = (Number(nextSummary.todaySpent) || 0) + amount
+        nextSummary.todaySpent = Math.max(0, (Number(nextSummary.todaySpent) || 0) + amount)
         nextSummary.todayRemaining = Number(nextSummary.dailyBudget) - nextSummary.todaySpent
         nextSummary.todaySaved = nextSummary.todaySpent <= Number(nextSummary.dailyBudget)
           ? Math.max(0, Number(nextSummary.dailyBudget) - nextSummary.todaySpent)
@@ -150,17 +237,17 @@ export const applyTransactionDeltaToLocalCache = (txData, syntheticTx = null) =>
 
     if (syntheticTx) {
       const prevRecent = Array.isArray(nextSummary.recentTransactions) ? nextSummary.recentTransactions : []
-      nextSummary.recentTransactions = [
-        syntheticTx,
-        ...prevRecent.filter((t) => (t._id || t.id) !== (syntheticTx._id || syntheticTx.id))
-      ].slice(0, 5)
+      if (sign === 1) {
+        nextSummary.recentTransactions = [
+          syntheticTx,
+          ...prevRecent.filter((t) => (t._id || t.id) !== (syntheticTx._id || syntheticTx.id))
+        ].slice(0, 5)
+      } else {
+        nextSummary.recentTransactions = prevRecent.filter((t) => (t._id || t.id) !== (syntheticTx._id || syntheticTx.id))
+      }
     }
 
-    try {
-      localStorage.setItem(SUMMARY_CACHE_KEY, JSON.stringify(nextSummary))
-    } catch (e) {
-      console.warn('Error writing summary cache:', e)
-    }
+    setStoredObject(SUMMARY_CACHE_KEY, nextSummary)
     return nextSummary
   }
 
@@ -168,80 +255,74 @@ export const applyTransactionDeltaToLocalCache = (txData, syntheticTx = null) =>
 }
 
 /**
- * Check if the browser currently has network connectivity
+ * Sync cached accounts list back into cached dashboard summary totals
  */
-export const isOnline = () => {
-  return typeof navigator !== 'undefined' ? navigator.onLine : true
+export const syncAccountsIntoSummaryCache = (accountsList) => {
+  if (!Array.isArray(accountsList)) return
+  setStoredArray(ACCOUNTS_CACHE_KEY, accountsList)
+  const summary = getCachedSummary()
+  if (summary && typeof summary === 'object') {
+    const nextSummary = {
+      ...summary,
+      accounts: accountsList,
+      totalBalance: accountsList.reduce((s, a) => s + (Number(a.balance) || 0), 0),
+      cashBalance: accountsList.filter((a) => a.type === 'cash').reduce((s, a) => s + (Number(a.balance) || 0), 0),
+      bankBalance: accountsList.filter((a) => a.type === 'bank').reduce((s, a) => s + (Number(a.balance) || 0), 0)
+    }
+    setStoredObject(SUMMARY_CACHE_KEY, nextSummary)
+  }
 }
 
 /**
- * Get current list of pending offline transactions
+ * Enqueue any generic API mutation (create / update / delete) for offline execution
+ * and later sequential sync with tempId -> serverId resolution.
  */
-export const getOfflineQueue = () => {
-  return getStoredArray(QUEUE_STORAGE_KEY)
-}
-
-/**
- * Save recent transactions to local cache for offline browsing
- */
-export const cacheTransactions = (transactions) => {
-  if (!Array.isArray(transactions)) return
-  // Cache the most recent 150 items to keep storage lightweight
-  setStoredArray(CACHE_STORAGE_KEY, transactions.slice(0, 150))
-}
-
-/**
- * Retrieve cached transactions combined with pending offline transactions
- */
-export const getCachedTransactions = () => {
-  const cached = getStoredArray(CACHE_STORAGE_KEY)
-  const queue = getStoredArray(QUEUE_STORAGE_KEY)
-
-  // Format queued items as synthetic transactions
-  const pendingTxs = queue.map((item) => ({
-    _id: item.tempId,
-    id: item.tempId,
-    title: item.data.title || 'Untitled Expense',
-    amount: Number(item.data.amount) || 0,
-    type: item.data.type || 'expense',
-    category: item.data.category || 'Other',
-    paymentMethod: item.data.paymentMethod || 'cash',
-    transactionDate: item.data.transactionDate || new Date().toISOString(),
-    description: item.data.description || '',
-    isOfflinePending: true,
-    createdAt: item.createdAt || new Date().toISOString()
-  }))
-
-  // Deduplicate and place pending items on top
-  const combined = [...pendingTxs, ...cached.filter((c) => !queue.some((q) => q.tempId === c._id))]
-  return combined
-}
-
-/**
- * Add a new transaction to the offline queue
- */
-export const enqueueOfflineTransaction = (transactionData) => {
-  const tempId = `offline_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
-  const queue = getOfflineQueue()
-
-  const queueItem = {
+export const enqueueOfflineMutation = ({
+  method,
+  url,
+  data = null,
+  entity,
+  action = 'update',
+  tempId = null,
+  targetId = null,
+  localRecord = null
+}) => {
+  const queue = getStoredArray(MUTATION_QUEUE_KEY)
+  const item = {
+    id: `mut_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    method: method.toLowerCase(),
+    url,
+    data,
+    entity,
+    action,
     tempId,
-    data: {
-      ...transactionData,
-      amount: Number(transactionData.amount) || 0
-    },
+    targetId,
+    localRecord,
     createdAt: new Date().toISOString()
   }
 
-  queue.push(queueItem)
-  setStoredArray(QUEUE_STORAGE_KEY, queue)
+  queue.push(item)
+  setStoredArray(MUTATION_QUEUE_KEY, queue)
+  emitQueueUpdated(localRecord || item)
+  return item
+}
+
+/**
+ * Add a new transaction to the offline queue (compatible with existing callers)
+ */
+export const enqueueOfflineTransaction = (transactionData) => {
+  const tempId = `offline_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
+  const cleanData = {
+    ...transactionData,
+    amount: Number(transactionData.amount) || 0
+  }
 
   const syntheticTx = {
     _id: tempId,
     id: tempId,
-    ...queueItem.data,
+    ...cleanData,
     isOfflinePending: true,
-    createdAt: queueItem.createdAt
+    createdAt: new Date().toISOString()
   }
 
   // Update cached list with this pending item
@@ -249,63 +330,188 @@ export const enqueueOfflineTransaction = (transactionData) => {
   setStoredArray(CACHE_STORAGE_KEY, [syntheticTx, ...cached.slice(0, 149)])
 
   // Immediately deduct/add transaction amount in cached account balances & dashboard summary
-  applyTransactionDeltaToLocalCache(queueItem.data, syntheticTx)
+  applyTransactionDeltaToLocalCache(cleanData, syntheticTx, 1)
 
-  // Emit event so UI components can react
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(
-      new CustomEvent('xpenz-offline-queue-updated', {
-        detail: { count: queue.length, item: syntheticTx }
-      })
-    )
-  }
+  // Enqueue into unified ordered mutation queue so edits/deletes on this tempId resolve properly
+  enqueueOfflineMutation({
+    method: 'post',
+    url: '/transactions',
+    data: cleanData,
+    entity: 'transaction',
+    action: 'create',
+    tempId,
+    localRecord: syntheticTx
+  })
 
   return syntheticTx
 }
 
+/**
+ * Generic cache-aware GET wrapper
+ */
+export const fetchWithOfflineCache = async ({ cacheKey, apiCall, defaultValue = [] }) => {
+  if (!isOnline()) {
+    const cached = localStorage.getItem(cacheKey)
+    const parsed = cached ? JSON.parse(cached) : defaultValue
+    return {
+      data: {
+        success: true,
+        offline: true,
+        data: parsed
+      }
+    }
+  }
+
+  try {
+    const response = await apiCall()
+    if (response?.data?.data !== undefined) {
+      setStoredObject(cacheKey, response.data.data)
+    }
+    return response
+  } catch (error) {
+    if (!error.response || !isOnline()) {
+      const cached = localStorage.getItem(cacheKey)
+      let parsed = defaultValue
+      try {
+        parsed = cached ? JSON.parse(cached) : defaultValue
+      } catch (e) {}
+      return {
+        data: {
+          success: true,
+          offline: true,
+          data: parsed
+        }
+      }
+    }
+    throw error
+  }
+}
+
 let isSyncing = false
 
+const resolveTempIdsInString = (str, idMap) => {
+  if (typeof str !== 'string') return str
+  let resolved = str
+  for (const [tempId, realId] of Object.entries(idMap)) {
+    if (resolved.includes(tempId)) {
+      resolved = resolved.split(tempId).join(realId)
+    }
+  }
+  return resolved
+}
+
+const resolveTempIdsInPayload = (obj, idMap) => {
+  if (!obj || typeof obj !== 'object') return obj
+  if (Array.isArray(obj)) return obj.map((v) => resolveTempIdsInPayload(v, idMap))
+  const copy = {}
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string' && idMap[v]) {
+      copy[k] = idMap[v]
+    } else if (typeof v === 'object' && v !== null) {
+      copy[k] = resolveTempIdsInPayload(v, idMap)
+    } else {
+      copy[k] = v
+    }
+  }
+  return copy
+}
+
 /**
- * Process the offline queue and upload each transaction to Supabase / Backend
+ * Process all queued offline transactions & mutations sequentially when online
  */
 export const syncOfflineQueue = async (onProgress = null) => {
   if (isSyncing || !isOnline()) return { synced: 0, failed: 0, remaining: getOfflineQueue().length }
 
-  const queue = getOfflineQueue()
-  if (queue.length === 0) return { synced: 0, failed: 0, remaining: 0 }
+  const legacyQueue = getStoredArray(QUEUE_STORAGE_KEY)
+  const mutationQueue = getStoredArray(MUTATION_QUEUE_KEY)
+  const totalItems = legacyQueue.length + mutationQueue.length
+
+  if (totalItems === 0) return { synced: 0, failed: 0, remaining: 0 }
 
   isSyncing = true
   let syncedCount = 0
   let failedCount = 0
-  const remainingQueue = []
+  const remainingLegacy = []
+  const remainingMutations = []
+  const idMap = getStoredObject(TEMP_ID_MAP_KEY) || {}
 
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('xpenz-sync-started', { detail: { total: queue.length } }))
+    window.dispatchEvent(new CustomEvent('xpenz-sync-started', { detail: { total: totalItems } }))
   }
 
-  for (let i = 0; i < queue.length; i++) {
-    const item = queue[i]
+  // 1. Sync any legacy transaction items first
+  for (let i = 0; i < legacyQueue.length; i++) {
+    const item = legacyQueue[i]
     try {
-      if (onProgress) onProgress(i + 1, queue.length)
-      const res = await API.post('/transactions', item.data)
+      if (onProgress) onProgress(i + 1, totalItems)
+      const payload = resolveTempIdsInPayload(item.data, idMap)
+      const res = await API.post('/transactions', payload)
       const serverTx = res.data?.data || res.data
+      const realId = serverTx?._id || serverTx?.id
+      if (item.tempId && realId) {
+        idMap[item.tempId] = realId
+        setStoredObject(TEMP_ID_MAP_KEY, idMap)
+      }
 
-      // Replace tempId in cached transactions with real server transaction
       const cached = getStoredArray(CACHE_STORAGE_KEY)
-      const updatedCache = cached.map((c) => (c._id === item.tempId ? serverTx : c))
-      setStoredArray(CACHE_STORAGE_KEY, updatedCache)
+      setStoredArray(CACHE_STORAGE_KEY, cached.map((c) => ((c._id || c.id) === item.tempId ? serverTx : c)))
+      syncedCount++
+    } catch (err) {
+      console.error(`Failed to sync legacy offline transaction ${item.tempId}:`, err)
+      remainingLegacy.push(item)
+      failedCount++
+    }
+  }
+  setStoredArray(QUEUE_STORAGE_KEY, remainingLegacy)
+
+  // 2. Sync ordered offline mutations (transactions, accounts, budget, loans, subscriptions, investments, insurances)
+  for (let i = 0; i < mutationQueue.length; i++) {
+    const mut = mutationQueue[i]
+    try {
+      if (onProgress) onProgress(legacyQueue.length + i + 1, totalItems)
+
+      const resolvedUrl = resolveTempIdsInString(mut.url, idMap)
+      const resolvedData = resolveTempIdsInPayload(mut.data, idMap)
+
+      let res
+      if (mut.method === 'post') {
+        res = await API.post(resolvedUrl, resolvedData)
+      } else if (mut.method === 'put') {
+        res = await API.put(resolvedUrl, resolvedData)
+      } else if (mut.method === 'patch') {
+        res = await API.patch(resolvedUrl, resolvedData)
+      } else if (mut.method === 'delete') {
+        res = await API.delete(resolvedUrl)
+      }
+
+      const returnedDoc = res?.data?.data
+      const realId = returnedDoc?._id || returnedDoc?.id
+      if (mut.tempId && realId) {
+        idMap[mut.tempId] = realId
+        setStoredObject(TEMP_ID_MAP_KEY, idMap)
+      }
+
+      if (mut.entity === 'transaction' && mut.action === 'create' && returnedDoc) {
+        const cached = getStoredArray(CACHE_STORAGE_KEY)
+        setStoredArray(CACHE_STORAGE_KEY, cached.map((c) => ((c._id || c.id) === mut.tempId ? returnedDoc : c)))
+      }
 
       syncedCount++
     } catch (err) {
-      console.error(`Failed to sync offline transaction ${item.tempId}:`, err)
-      // Keep in queue to retry on next connectivity cycle
-      remainingQueue.push(item)
+      console.error(`Failed to sync offline mutation (${mut.entity} ${mut.method} ${mut.url}):`, err)
+      remainingMutations.push(mut)
       failedCount++
     }
   }
 
-  setStoredArray(QUEUE_STORAGE_KEY, remainingQueue)
+  setStoredArray(MUTATION_QUEUE_KEY, remainingMutations)
+  if (remainingLegacy.length === 0 && remainingMutations.length === 0) {
+    try { localStorage.removeItem(TEMP_ID_MAP_KEY) } catch (e) {}
+  }
+
   isSyncing = false
+
+  const remainingTotal = remainingLegacy.length + remainingMutations.length
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
@@ -313,27 +519,18 @@ export const syncOfflineQueue = async (onProgress = null) => {
         detail: {
           synced: syncedCount,
           failed: failedCount,
-          remaining: remainingQueue.length
+          remaining: remainingTotal
         }
       })
     )
-    window.dispatchEvent(
-      new CustomEvent('xpenz-offline-queue-updated', {
-        detail: { count: remainingQueue.length }
-      })
-    )
+    emitQueueUpdated()
   }
 
-  return { synced: syncedCount, failed: failedCount, remaining: remainingQueue.length }
+  return { synced: syncedCount, failed: failedCount, remaining: remainingTotal }
 }
 
 /**
  * Initialize fully automatic sync listeners
- * Triggers seamlessly on:
- * 1. Network 'online' events
- * 2. Tab/screen refocus (visibilitychange)
- * 3. 10-second background polling whenever items are pending
- * 4. App launch
  */
 export const initOfflineSyncListener = () => {
   if (typeof window === 'undefined') return
@@ -344,9 +541,8 @@ export const initOfflineSyncListener = () => {
     }
   }
 
-  // 1. Trigger immediately when internet connectivity is restored
   window.addEventListener('online', () => {
-    console.log('[OfflineSync] Connection restored. Automatically syncing pending transactions...')
+    console.log('[OfflineSync] Connection restored. Automatically syncing pending changes...')
     window.dispatchEvent(new CustomEvent('xpenz-connection-restored'))
     triggerAutoSync()
   })
@@ -356,19 +552,16 @@ export const initOfflineSyncListener = () => {
     window.dispatchEvent(new CustomEvent('xpenz-connection-lost'))
   })
 
-  // 2. Trigger when user returns to app / unlocks screen
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       triggerAutoSync()
     }
   })
 
-  // 3. Background heartbeat: automatically checks every 10 seconds for any unsynced records
   setInterval(() => {
     triggerAutoSync()
   }, 10000)
 
-  // 4. Initial check on startup
   if (isOnline()) {
     setTimeout(() => {
       triggerAutoSync()
