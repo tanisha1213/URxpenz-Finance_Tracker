@@ -38,6 +38,7 @@ public class PlayBillingPlugin extends Plugin implements PurchasesUpdatedListene
                         .enablePrepaidPlans()
                         .build()
                 )
+                .enableAutoServiceReconnection()
                 .build();
         }
 
@@ -95,7 +96,10 @@ public class PlayBillingPlugin extends Plugin implements PurchasesUpdatedListene
                 .setProductList(Collections.singletonList(product))
                 .build();
 
-            billingClient.queryProductDetailsAsync(params, (billingResult, productDetailsList) -> {
+            billingClient.queryProductDetailsAsync(params, (billingResult, queryProductDetailsResult) -> {
+                List<ProductDetails> productDetailsList = queryProductDetailsResult != null
+                    ? queryProductDetailsResult.getProductDetailsList()
+                    : null;
                 if (billingResult.getResponseCode() != BillingClient.BillingResponseCode.OK
                         || productDetailsList == null
                         || productDetailsList.isEmpty()) {
