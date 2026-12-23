@@ -127,3 +127,31 @@ export const triggerDailyBudgetCheck = async (req, res) => {
     });
   }
 };
+
+export const runScheduledNotifications = async (req, res) => {
+  try {
+    const cronSecret = process.env.CRON_SECRET;
+    if (cronSecret) {
+      const authHeader = req.headers.authorization || '';
+      if (authHeader !== `Bearer ${cronSecret}`) {
+        return res.status(401).json({ success: false, message: 'Unauthorized cron call' });
+      }
+    }
+
+    const [remindersSent, dailyBudgetSent] = await Promise.all([
+      checkAndDispatchReminders(),
+      checkAndDispatchDailyBudgetSummaries()
+    ]);
+
+    res.status(200).json({
+      success: true,
+      remindersSent,
+      dailyBudgetSent
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};

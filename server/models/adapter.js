@@ -185,39 +185,41 @@ export class SupabaseQueryBuilder {
 
       let docs = (data || []).map(row => new SupabaseDocument(this._table, mapDoc(row)));
 
-      // Emulate populate functionality using secondary queries
+      // Emulate populate functionality in parallel to avoid sequential round-trip waterfalls
       if (this._populates.length > 0 && docs.length > 0) {
-        for (const pop of this._populates) {
-          const field = pop.field;
-          const refTable =
-            field === 'accountId' || field === 'toAccountId'
-              ? 'accounts'
-              : field === 'loanId'
-              ? 'loans'
-              : null;
-          if (!refTable) continue;
+        await Promise.all(
+          this._populates.map(async (pop) => {
+            const field = pop.field;
+            const refTable =
+              field === 'accountId' || field === 'toAccountId'
+                ? 'accounts'
+                : field === 'loanId'
+                ? 'loans'
+                : null;
+            if (!refTable) return;
 
-          const ids = [...new Set(docs.map(d => d[field]).filter(Boolean))];
-          if (ids.length === 0) continue;
+            const ids = [...new Set(docs.map(d => d[field]).filter(Boolean))];
+            if (ids.length === 0) return;
 
-          const { data: refData, error: refError } = await supabase
-            .from(refTable)
-            .select('*')
-            .in('id', ids);
+            const { data: refData, error: refError } = await supabase
+              .from(refTable)
+              .select('*')
+              .in('id', ids);
 
-          if (!refError && refData) {
-            const refMap = {};
-            refData.forEach(row => {
-              refMap[row.id] = mapDoc(row);
-            });
+            if (!refError && refData) {
+              const refMap = {};
+              refData.forEach(row => {
+                refMap[row.id] = mapDoc(row);
+              });
 
-            docs.forEach(doc => {
-              if (doc[field]) {
-                doc[field] = refMap[doc[field]] || null;
-              }
-            });
-          }
-        }
+              docs.forEach(doc => {
+                if (doc[field]) {
+                  doc[field] = refMap[doc[field]] || null;
+                }
+              });
+            }
+          })
+        );
       }
 
       const finalResult = this._single ? (docs.length > 0 ? docs[0] : null) : docs;

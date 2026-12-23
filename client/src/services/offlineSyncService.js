@@ -2,6 +2,8 @@ import API from './api'
 
 const QUEUE_STORAGE_KEY = 'xpenz_offline_queue'
 const CACHE_STORAGE_KEY = 'xpenz_cached_transactions'
+const ACCOUNTS_CACHE_KEY = 'xpenz_cached_accounts'
+const SUMMARY_CACHE_KEY = 'xpenz_cached_summary'
 
 // Helper to safely parse JSON from localStorage
 const getStoredArray = (key) => {
@@ -21,6 +23,148 @@ const setStoredArray = (key, data) => {
   } catch (err) {
     console.warn(`Error writing ${key} to storage:`, err)
   }
+}
+
+export const getCachedAccounts = () => {
+  return getStoredArray(ACCOUNTS_CACHE_KEY)
+}
+
+export const getCachedSummary = () => {
+  try {
+    const raw = localStorage.getItem(SUMMARY_CACHE_KEY)
+    return raw ? JSON.parse(raw) : null
+  } catch (err) {
+    return null
+  }
+}
+
+/**
+ * Apply an income, expense, or transfer transaction delta immediately to locally cached
+ * account balances and dashboard summary so users see updated amounts right away offline or optimistically.
+ */
+export const applyTransactionDeltaToLocalCache = (txData, syntheticTx = null) => {
+  if (!txData) return null
+  const amount = Number(txData.amount) || 0
+  if (amount <= 0) return getCachedSummary()
+
+  const type = txData.type || 'expense'
+  const method = txData.paymentMethod || 'cash'
+  const mainAccId = typeof txData.accountId === 'object' ? (txData.accountId?._id || txData.accountId?.id) : txData.accountId
+  const toAccId = typeof txData.toAccountId === 'object' ? (txData.toAccountId?._id || txData.toAccountId?.id) : txData.toAccountId
+
+  const applyAccountDelta = (accountsList) => {
+    if (!Array.isArray(accountsList) || accountsList.length === 0) return accountsList
+    const updated = accountsList.map((acc) => ({ ...acc }))
+
+    const findTargetIndex = (id, preferCash) => {
+      if (id) {
+        const idx = updated.findIndex((a) => String(a._id || a.id) === String(id))
+        if (idx !== -1) return idx
+      }
+      if (preferCash) {
+        const cashIdx = updated.findIndex((a) => a.type === 'cash')
+        if (cashIdx !== -1) return cashIdx
+      } else {
+        const bankIdx = updated.findIndex((a) => a.type === 'bank')
+        if (bankIdx !== -1) return bankIdx
+      }
+      return 0
+    }
+
+    if (type === 'income') {
+      const idx = findTargetIndex(mainAccId, method === 'cash')
+      updated[idx].balance = (Number(updated[idx].balance) || 0) + amount
+    } else if (type === 'expense') {
+      const idx = findTargetIndex(mainAccId, method === 'cash')
+      updated[idx].balance = (Number(updated[idx].balance) || 0) - amount
+    } else if (type === 'transfer') {
+      const fromIdx = findTargetIndex(mainAccId, method === 'cash')
+      updated[fromIdx].balance = (Number(updated[fromIdx].balance) || 0) - amount
+      if (toAccId) {
+        const toIdx = updated.findIndex((a) => String(a._id || a.id) === String(toAccId))
+        if (toIdx !== -1) {
+          updated[toIdx].balance = (Number(updated[toIdx].balance) || 0) + amount
+        }
+      }
+    }
+
+    return updated
+  }
+
+  // 1. Update cached accounts
+  const cachedAccounts = getCachedAccounts()
+  const updatedAccounts = applyAccountDelta(cachedAccounts)
+  if (Array.isArray(updatedAccounts) && updatedAccounts.length > 0) {
+    setStoredArray(ACCOUNTS_CACHE_KEY, updatedAccounts)
+  }
+
+  // 2. Update cached dashboard summary
+  const summary = getCachedSummary()
+  if (summary && typeof summary === 'object') {
+    const nextSummary = { ...summary }
+    const summaryAccounts = applyAccountDelta(
+      Array.isArray(summary.accounts) && summary.accounts.length > 0 ? summary.accounts : updatedAccounts
+    )
+
+    if (Array.isArray(summaryAccounts) && summaryAccounts.length > 0) {
+      nextSummary.accounts = summaryAccounts
+      nextSummary.totalBalance = summaryAccounts.reduce((s, a) => s + (Number(a.balance) || 0), 0)
+      nextSummary.cashBalance = summaryAccounts
+        .filter((a) => a.type === 'cash')
+        .reduce((s, a) => s + (Number(a.balance) || 0), 0)
+      nextSummary.bankBalance = summaryAccounts
+        .filter((a) => a.type === 'bank')
+        .reduce((s, a) => s + (Number(a.balance) || 0), 0)
+    } else {
+      const curTotal = Number(nextSummary.totalBalance) || 0
+      if (type === 'income') nextSummary.totalBalance = curTotal + amount
+      else if (type === 'expense') nextSummary.totalBalance = curTotal - amount
+    }
+
+    if (type === 'income') {
+      nextSummary.totalIncome = (Number(nextSummary.totalIncome) || 0) + amount
+      nextSummary.savings = (Number(nextSummary.totalIncome) || 0) - (Number(nextSummary.totalExpense) || 0)
+    } else if (type === 'expense') {
+      nextSummary.totalExpense = (Number(nextSummary.totalExpense) || 0) + amount
+      nextSummary.savings = (Number(nextSummary.totalIncome) || 0) - (Number(nextSummary.totalExpense) || 0)
+      if (Number(nextSummary.monthlyBudget) > 0) {
+        nextSummary.budgetRemaining = Number(nextSummary.monthlyBudget) - Number(nextSummary.totalExpense)
+      }
+
+      const txDate = txData.transactionDate ? new Date(txData.transactionDate) : new Date()
+      const now = new Date()
+      const isToday =
+        txDate.getFullYear() === now.getFullYear() &&
+        txDate.getMonth() === now.getMonth() &&
+        txDate.getDate() === now.getDate()
+
+      if (isToday && Number(nextSummary.dailyBudget) > 0) {
+        nextSummary.todaySpent = (Number(nextSummary.todaySpent) || 0) + amount
+        nextSummary.todayRemaining = Number(nextSummary.dailyBudget) - nextSummary.todaySpent
+        nextSummary.todaySaved = nextSummary.todaySpent <= Number(nextSummary.dailyBudget)
+          ? Math.max(0, Number(nextSummary.dailyBudget) - nextSummary.todaySpent)
+          : 0
+        nextSummary.isOverspentToday = nextSummary.todaySpent > Number(nextSummary.dailyBudget)
+      }
+    }
+
+    if (syntheticTx) {
+      const prevRecent = Array.isArray(nextSummary.recentTransactions) ? nextSummary.recentTransactions : []
+      nextSummary.recentTransactions = [
+        syntheticTx,
+        ...prevRecent.filter((t) => (t._id || t.id) !== (syntheticTx._id || syntheticTx.id))
+      ].slice(0, 5)
+    }
+
+    try {
+      localStorage.setItem(SUMMARY_CACHE_KEY, JSON.stringify(nextSummary))
+    } catch (e) {
+      console.warn('Error writing summary cache:', e)
+    }
+    return nextSummary
+  }
+
+  return null
 }
 
 /**
@@ -103,6 +247,9 @@ export const enqueueOfflineTransaction = (transactionData) => {
   // Update cached list with this pending item
   const cached = getStoredArray(CACHE_STORAGE_KEY)
   setStoredArray(CACHE_STORAGE_KEY, [syntheticTx, ...cached.slice(0, 149)])
+
+  // Immediately deduct/add transaction amount in cached account balances & dashboard summary
+  applyTransactionDeltaToLocalCache(queueItem.data, syntheticTx)
 
   // Emit event so UI components can react
   if (typeof window !== 'undefined') {

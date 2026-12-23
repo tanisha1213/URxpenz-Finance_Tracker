@@ -39,16 +39,37 @@ export function NotificationProvider({ children }) {
   const [pushLoading, setPushLoading] = useState(false)
   const seenIdsRef = useRef(new Set())
 
-  // Check initial push support and permission
+  // Ensure high-importance Android notification channel exists and auto-sync permissions
   useEffect(() => {
     if (isNative) {
       setIsPushSupported(true)
+      LocalNotifications.createChannel({
+        id: 'urxpenz_alerts',
+        name: 'URxpenz Budget & Bill Alerts',
+        description: 'Daily budget targets, EMI due dates, and recurring bill reminders',
+        importance: 5,
+        visibility: 1,
+        vibration: true
+      }).catch(() => {})
+
       LocalNotifications.checkPermissions()
-        .then((perm) => {
-          setPushPermission(perm.display)
-          const isGranted = perm.display === 'granted'
+        .then(async (perm) => {
+          let display = perm.display
+          if (display === 'prompt' && !localStorage.getItem('xpenz_native_prompted')) {
+            localStorage.setItem('xpenz_native_prompted', 'true')
+            try {
+              const req = await LocalNotifications.requestPermissions()
+              display = req.display
+            } catch (e) {}
+          }
+          setPushPermission(display)
+          const isGranted = display === 'granted'
           const savedPref = localStorage.getItem('xpenz_native_push_enabled') !== 'false'
           setIsPushSubscribed(isGranted && savedPref)
+          if (isGranted && savedPref) {
+            const savedAlertTime = localStorage.getItem('xpenz_daily_alert_time') || '20:00'
+            scheduleDailyBudgetLocal(savedAlertTime, 0)
+          }
         })
         .catch(() => {
           const saved = localStorage.getItem('xpenz_native_push_enabled') === 'true'
@@ -96,6 +117,10 @@ export function NotificationProvider({ children }) {
       const perm = await LocalNotifications.checkPermissions()
       if (perm.display !== 'granted') return
 
+      if (alertTime) {
+        localStorage.setItem('xpenz_daily_alert_time', alertTime)
+      }
+
       const [h, m] = (alertTime || '20:00').split(':').map(Number)
       const hour = isNaN(h) ? 20 : h
       const minute = isNaN(m) ? 0 : m
@@ -106,6 +131,7 @@ export function NotificationProvider({ children }) {
         notifications: [
           {
             id: 2001,
+            channelId: 'urxpenz_alerts',
             title: 'Daily Budget Alert 📊',
             body: dailyLimit > 0
               ? `Daily Budget Reminder: Check today's spending against your ₹${Number(dailyLimit).toLocaleString('en-IN')} target.`
@@ -120,6 +146,69 @@ export function NotificationProvider({ children }) {
       })
     } catch (err) {
       console.warn('[NotificationContext] Failed to schedule daily budget local notification:', err)
+    }
+  }
+
+  /**
+   * Schedule native Android OS notifications for upcoming EMIs, SIPs, Insurance & Subscriptions
+   * so reminders fire reliably outside the app even when closed or offline.
+   */
+  const syncUpcomingLocalReminders = async ({ upcomingPayments = [], dailyBudget = 0 } = {}) => {
+    if (!isNative) return
+    try {
+      const perm = await LocalNotifications.checkPermissions()
+      if (perm.display !== 'granted') return
+      if (localStorage.getItem('xpenz_native_push_enabled') === 'false') return
+
+      const savedAlertTime = localStorage.getItem('xpenz_daily_alert_time') || '20:00'
+      await scheduleDailyBudgetLocal(savedAlertTime, dailyBudget)
+
+      // Clear previously scheduled due-date notification IDs (3000-3049)
+      const cancelList = Array.from({ length: 50 }, (_, idx) => ({ id: 3000 + idx }))
+      await LocalNotifications.cancel({ notifications: cancelList }).catch(() => {})
+
+      const now = Date.now()
+      const horizonMs = 14 * 24 * 60 * 60 * 1000
+      const toSchedule = []
+      let nextId = 3000
+
+      for (const item of upcomingPayments) {
+        if (!item?.dueDate || nextId >= 3048) break
+        const due = new Date(item.dueDate)
+        if (isNaN(due.getTime())) continue
+
+        // Morning of due date (09:00 AM local)
+        const dueMorning = new Date(due.getFullYear(), due.getMonth(), due.getDate(), 9, 0, 0)
+        // 1 day before due date (09:00 AM local)
+        const dayBefore = new Date(dueMorning.getTime() - 24 * 60 * 60 * 1000)
+        const amtText = item.amount ? ` (₹${Number(item.amount).toLocaleString('en-IN')})` : ''
+
+        if (dayBefore.getTime() > now && dayBefore.getTime() - now <= horizonMs) {
+          toSchedule.push({
+            id: nextId++,
+            channelId: 'urxpenz_alerts',
+            title: `Upcoming Payment Tomorrow ⏰`,
+            body: `${item.title}${amtText} is due tomorrow.`,
+            schedule: { at: dayBefore, allowWhileIdle: true }
+          })
+        }
+
+        if (dueMorning.getTime() > now && dueMorning.getTime() - now <= horizonMs && nextId < 3050) {
+          toSchedule.push({
+            id: nextId++,
+            channelId: 'urxpenz_alerts',
+            title: `Payment Due Today 🔔`,
+            body: `${item.title}${amtText} is due today. Tap to log or review.`,
+            schedule: { at: dueMorning, allowWhileIdle: true }
+          })
+        }
+      }
+
+      if (toSchedule.length > 0) {
+        await LocalNotifications.schedule({ notifications: toSchedule })
+      }
+    } catch (err) {
+      console.warn('[NotificationContext] Failed to sync upcoming local reminders:', err)
     }
   }
 
@@ -182,8 +271,15 @@ export function NotificationProvider({ children }) {
       const { time, dailyLimit } = e.detail || {}
       scheduleDailyBudgetLocal(time, dailyLimit)
     }
+    const handleSyncLocalReminders = (e) => {
+      syncUpcomingLocalReminders(e.detail || {})
+    }
     window.addEventListener('xpenz-daily-alert-time-updated', handleDailyAlertTimeUpdated)
-    return () => window.removeEventListener('xpenz-daily-alert-time-updated', handleDailyAlertTimeUpdated)
+    window.addEventListener('xpenz-sync-local-reminders', handleSyncLocalReminders)
+    return () => {
+      window.removeEventListener('xpenz-daily-alert-time-updated', handleDailyAlertTimeUpdated)
+      window.removeEventListener('xpenz-sync-local-reminders', handleSyncLocalReminders)
+    }
   }, [isNative])
 
   /**
@@ -382,12 +478,13 @@ export function NotificationProvider({ children }) {
       return updated.slice(-2)
     })
 
-    // If native Android, schedule local notification
+      // If native Android, schedule local notification
     if (isNative && isPushSubscribed) {
       LocalNotifications.schedule({
         notifications: [
           {
             id: Math.floor(Date.now() % 100000),
+            channelId: 'urxpenz_alerts',
             title: title || 'URxpenz Alert',
             body: message || '',
             schedule: { at: new Date(Date.now() + 100) }

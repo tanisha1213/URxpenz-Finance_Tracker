@@ -93,8 +93,21 @@ function Balance() {
   useEffect(() => {
     fetchAccounts(true)
     const handleSyncComplete = () => fetchAccounts(true)
+    const handleOfflineQueueUpdated = () => {
+      try {
+        const cached = localStorage.getItem('xpenz_cached_accounts')
+        if (cached) {
+          const parsed = JSON.parse(cached)
+          if (Array.isArray(parsed) && parsed.length > 0) setAccounts(parsed)
+        }
+      } catch (e) { }
+    }
     window.addEventListener('xpenz-offline-synced', handleSyncComplete)
-    return () => window.removeEventListener('xpenz-offline-synced', handleSyncComplete)
+    window.addEventListener('xpenz-offline-queue-updated', handleOfflineQueueUpdated)
+    return () => {
+      window.removeEventListener('xpenz-offline-synced', handleSyncComplete)
+      window.removeEventListener('xpenz-offline-queue-updated', handleOfflineQueueUpdated)
+    }
   }, [])
 
   const handleOpenAdd = () => {

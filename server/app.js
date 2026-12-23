@@ -84,22 +84,12 @@ export const connectDB = async () => {
   }
 };
 
-// Auto-connect database for serverless and local runs
-connectDB().catch((err) => {
-  console.error('Failed to initialize database connection:', err.message);
-});
-
-// Middleware to ensure DB connection is established before routing requests
-app.use(async (req, res, next) => {
-  try {
-    next();
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      message: `Database check failed: ${err.message}`
-    });
-  }
-});
+// Auto-connect & start in-process scheduler only for persistent non-serverless local runs
+if (!process.env.VERCEL) {
+  connectDB().catch((err) => {
+    console.error('Failed to initialize database connection:', err.message);
+  });
+}
 
 // Auth-specific rate limiter (strict protection against brute-force attacks)
 const authLimiter = rateLimit({
@@ -157,8 +147,10 @@ app.use('/api/notifications', notificationRoutes);
 app.use('/api/billing', billingRoutes);
 app.use('/api/referral', referralRoutes);
 
-// Initialize background loan & EMI reminder scheduler
-initNotificationScheduler();
+// Initialize in-process background scheduler only outside serverless environments (Vercel uses /api/notifications/cron)
+if (!process.env.VERCEL) {
+  initNotificationScheduler();
+}
 
 // Health check
 app.get(['/health', '/api/health'], (req, res) => {

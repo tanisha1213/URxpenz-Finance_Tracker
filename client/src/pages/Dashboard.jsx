@@ -25,7 +25,12 @@ import { useTheme } from '../context/ThemeContext'
 import { useLanguage } from '../context/LanguageContext'
 import { useNotification } from '../context/NotificationContext'
 import { getLoans, addLoan } from '../services/loanService'
-import { getCachedTransactions } from '../services/offlineSyncService'
+import {
+  getCachedTransactions,
+  getCachedSummary,
+  applyTransactionDeltaToLocalCache,
+  isOnline
+} from '../services/offlineSyncService'
 
 const DEFAULT_SUMMARY = {
   totalIncome: 0,
@@ -199,6 +204,18 @@ function Dashboard() {
           const freshSummary = { ...DEFAULT_SUMMARY, ...response.data.data }
           setSummary(freshSummary)
           localStorage.setItem('xpenz_cached_summary', JSON.stringify(freshSummary))
+          if (Array.isArray(freshSummary.accounts)) {
+            localStorage.setItem('xpenz_cached_accounts', JSON.stringify(freshSummary.accounts))
+          }
+          window.dispatchEvent(
+            new CustomEvent('xpenz-sync-local-reminders', {
+              detail: {
+                upcomingPayments: freshSummary.upcomingPayments || [],
+                dailyBudget: freshSummary.dailyBudget || 0,
+                todaySpent: freshSummary.todaySpent || 0
+              }
+            })
+          )
         }
         setError('')
       })
@@ -217,7 +234,13 @@ function Dashboard() {
       fetchLoans()
     }
     const handleQueueChange = () => {
-      loadDashboard()
+      const updated = getCachedSummary()
+      if (updated) {
+        setSummary({ ...DEFAULT_SUMMARY, ...updated })
+      }
+      if (isOnline()) {
+        loadDashboard()
+      }
     }
     window.addEventListener('xpenz-offline-synced', handleSyncComplete)
     window.addEventListener('xpenz-offline-queue-updated', handleQueueChange)
@@ -376,22 +399,33 @@ function Dashboard() {
           ...form,
           loanId: (form.isLoan && form.loanAction === 'link') ? form.loanId : undefined
         }
-        await dispatch(saveTransaction({ id: null, data: payload })).unwrap()
+        const savedTx = await dispatch(saveTransaction({ id: null, data: payload })).unwrap()
         setShowForm(false)
         setForm(emptyForm)
-        const response = await getDashboardSummary()
-        const newSum = response.data.data
-        setSummary(newSum)
-        if (newSum && Number(newSum.dailyBudget) > 0 && Number(newSum.todaySpent) > Number(newSum.dailyBudget)) {
-          const diff = Number(newSum.todaySpent) - Number(newSum.dailyBudget)
-          triggerPopup({
-            id: `daily-budget-over-${Date.now()}`,
-            title: 'Daily Budget Exceeded! ⚠️',
-            message: `This expense brought today's spending to ₹${Number(newSum.todaySpent).toLocaleString('en-IN')}, exceeding your daily limit of ₹${Number(newSum.dailyBudget).toLocaleString('en-IN')} by ₹${diff.toLocaleString('en-IN')}!`,
-            type: 'overdue'
-          })
+
+        // Apply optimistic local update immediately (offline already updated via enqueueOfflineTransaction)
+        const newSum = savedTx?.isOfflinePending
+          ? getCachedSummary()
+          : applyTransactionDeltaToLocalCache(payload, savedTx)
+
+        if (newSum) {
+          setSummary({ ...DEFAULT_SUMMARY, ...newSum })
+          if (Number(newSum.dailyBudget) > 0 && Number(newSum.todaySpent) > Number(newSum.dailyBudget)) {
+            const diff = Number(newSum.todaySpent) - Number(newSum.dailyBudget)
+            triggerPopup({
+              id: `daily-budget-over-${Date.now()}`,
+              title: 'Daily Budget Exceeded! ⚠️',
+              message: `This expense brought today's spending to ₹${Number(newSum.todaySpent).toLocaleString('en-IN')}, exceeding your daily limit of ₹${Number(newSum.dailyBudget).toLocaleString('en-IN')} by ₹${diff.toLocaleString('en-IN')}!`,
+              type: 'overdue'
+            })
+          }
         }
-        fetchLoans()
+
+        // Reconcile silently in background when online without blocking UI
+        if (isOnline()) {
+          loadDashboard()
+          fetchLoans()
+        }
       }
     } catch (err) {
       setMessage(err.response?.data?.message || err || 'Failed to save transaction')
@@ -406,23 +440,22 @@ function Dashboard() {
 
   // Gracefully bypassed error screen to allow full offline dashboard view
 
-  // Compute display balance from summary or cached accounts
+  // Compute display balance from summary (accurately handles 0 & negative balances) or cached accounts
   const displayTotalBalance = useMemo(() => {
-    if (summary?.totalBalance && summary.totalBalance > 0) {
-      return summary.totalBalance
+    if (Array.isArray(summary?.accounts) && summary.accounts.length > 0) {
+      return Number(summary.totalBalance) || 0
     }
     try {
       const cachedAccs = localStorage.getItem('xpenz_cached_accounts')
       if (cachedAccs) {
         const parsed = JSON.parse(cachedAccs)
         if (Array.isArray(parsed) && parsed.length > 0) {
-          const sum = parsed.reduce((acc, curr) => acc + (Number(curr.balance) || 0), 0)
-          if (sum > 0) return sum
+          return parsed.reduce((acc, curr) => acc + (Number(curr.balance) || 0), 0)
         }
       }
     } catch (e) { }
-    return summary?.totalBalance || 0
-  }, [summary?.totalBalance])
+    return Number(summary?.totalBalance) || 0
+  }, [summary?.totalBalance, summary?.accounts])
 
   // Compute recent transactions including offline queued transactions
   const displayRecentTransactions = useMemo(() => {

@@ -2,6 +2,12 @@
   "name": "urxpenz",
   "version": 2,
   "regions": ["bom1"],
+  "crons": [
+    {
+      "path": "/api/notifications/cron",
+      "schedule": "30 14 * * *"
+    }
+  ],
   "builds": [
     {
       "src": "server/app.js",

@@ -14,6 +14,7 @@ import {
 import { useLanguage } from '../context/LanguageContext'
 import { getLoans, addLoan, updateLoan, deleteLoan } from '../services/loanService'
 import { getAccounts } from '../services/accountService'
+import { applyTransactionDeltaToLocalCache, getCachedAccounts, isOnline } from '../services/offlineSyncService'
 import Loans from './Loans'
 import Investments from './Investments'
 import Insurance from './Insurance'
@@ -161,8 +162,13 @@ function Transactions() {
       const [loansRes, accountsRes] = await Promise.all([getLoans(), getAccounts()])
       setLoans(loansRes.data.data)
       setAccounts(accountsRes.data.data)
+      if (Array.isArray(accountsRes?.data?.data)) {
+        localStorage.setItem('xpenz_cached_accounts', JSON.stringify(accountsRes.data.data))
+      }
     } catch (err) {
       console.error('Failed to fetch support data:', err)
+      const cachedAccs = getCachedAccounts()
+      if (cachedAccs.length > 0) setAccounts(cachedAccs)
     } finally {
       setLoansLoading(false)
     }
@@ -434,11 +440,24 @@ function Transactions() {
           ...form,
           loanId: (form.isLoan && form.loanAction === 'link') ? form.loanId : undefined
         }
-        await dispatch(saveTransaction({ id: editingId, data: payload })).unwrap()
+        const savedTx = await dispatch(saveTransaction({ id: editingId, data: payload })).unwrap()
         setShowForm(false)
-        dispatch(fetchTransactions(query))
-        fetchLoansAndAccounts()
-        setMessage(editingId ? 'Transaction updated successfully.' : 'Transaction created successfully.')
+        if (!editingId) {
+          if (!savedTx?.isOfflinePending) {
+            applyTransactionDeltaToLocalCache(payload, savedTx)
+          }
+          const updatedAccs = getCachedAccounts()
+          if (updatedAccs.length > 0) setAccounts(updatedAccs)
+        }
+        if (isOnline()) {
+          dispatch(fetchTransactions(query))
+          fetchLoansAndAccounts()
+        }
+        setMessage(
+          savedTx?.isOfflinePending
+            ? 'Saved offline! Balance updated locally and queued for auto-sync.'
+            : (editingId ? 'Transaction updated successfully.' : 'Transaction created successfully.')
+        )
       }
     } catch (err) {
       setMessage(err.response?.data?.message || err || 'Failed to save transaction')

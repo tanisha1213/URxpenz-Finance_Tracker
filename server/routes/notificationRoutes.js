@@ -5,13 +5,16 @@ import {
   unsubscribe,
   sendTestNotification,
   triggerReminderCheck,
-  triggerDailyBudgetCheck
+  triggerDailyBudgetCheck,
+  runScheduledNotifications
 } from '../controllers/notificationController.js';
 import { protect } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
 router.get('/vapid-public-key', getVapidPublicKey);
+router.get('/cron', runScheduledNotifications);
+router.post('/cron', runScheduledNotifications);
 router.post('/subscribe', protect, subscribe);
 router.post('/unsubscribe', protect, unsubscribe);
 router.post('/send-test', protect, sendTestNotification);

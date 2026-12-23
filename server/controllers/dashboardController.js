@@ -10,14 +10,23 @@ import { getUserSubscription } from '../utils/subscriptionHelper.js';
 import { processAutoDeductions } from './subscriptionController.js';
 import { summarizeTransactions } from '../services/financeAnalyzer.js';
 
+// Track last auto-deduction check per user to prevent redundant DB scans on rapid reloads
+const lastAutoDeductionRun = new Map();
+const AUTO_DEDUCTION_COOLDOWN_MS = 10 * 60 * 1000;
+
 export const getDashboardSummary = async (req, res) => {
   try {
     const userId = req.userId;
 
-    // 0. Fire background auto-deductions asynchronously without blocking page response
-    processAutoDeductions(userId).catch(err => {
-      console.warn('Dashboard: auto-deductions background notice:', err.message);
-    });
+    // 0. Fire background auto-deductions at most once per cooldown window per user
+    const nowMs = Date.now();
+    const lastRun = lastAutoDeductionRun.get(userId) || 0;
+    if (nowMs - lastRun > AUTO_DEDUCTION_COOLDOWN_MS) {
+      lastAutoDeductionRun.set(userId, nowMs);
+      processAutoDeductions(userId).catch(err => {
+        console.warn('Dashboard: auto-deductions background notice:', err.message);
+      });
+    }
 
     const now = new Date();
     const currentMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);

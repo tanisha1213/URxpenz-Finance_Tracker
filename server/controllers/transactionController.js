@@ -11,10 +11,11 @@ const extractId = (val) => {
 
 // Helper to adjust account balance based on transaction type and operation (apply/revert)
 const adjustBalances = async (transaction, operation) => {
-  if (!transaction) return;
+  const result = { mainAccount: null, toAccount: null, loan: null };
+  if (!transaction) return result;
   
   const amount = Number(transaction.amount);
-  if (isNaN(amount) || amount <= 0) return;
+  if (isNaN(amount) || amount <= 0) return result;
 
   const mainAccId = extractId(transaction.accountId);
   const toAccId = extractId(transaction.toAccountId);
@@ -27,6 +28,7 @@ const adjustBalances = async (transaction, operation) => {
         const currentBal = Number(account.balance) || 0;
         account.balance = currentBal + (operation === 'apply' ? amount : -amount);
         await account.save();
+        result.mainAccount = account;
       }
     }
   } else if (transaction.type === 'expense') {
@@ -36,26 +38,28 @@ const adjustBalances = async (transaction, operation) => {
         const currentBal = Number(account.balance) || 0;
         account.balance = currentBal + (operation === 'apply' ? -amount : amount);
         await account.save();
+        result.mainAccount = account;
       }
     }
   } else if (transaction.type === 'transfer') {
-    // Deduct from source account (From)
-    if (mainAccId) {
-      const fromAccount = await Account.findById(mainAccId);
-      if (fromAccount) {
-        const currentBal = Number(fromAccount.balance) || 0;
-        fromAccount.balance = currentBal + (operation === 'apply' ? -amount : amount);
-        await fromAccount.save();
-      }
+    const [fromAccount, toAccount] = await Promise.all([
+      mainAccId ? Account.findById(mainAccId) : Promise.resolve(null),
+      toAccId ? Account.findById(toAccId) : Promise.resolve(null)
+    ]);
+
+    const savePromises = [];
+    if (fromAccount) {
+      const currentBal = Number(fromAccount.balance) || 0;
+      fromAccount.balance = currentBal + (operation === 'apply' ? -amount : amount);
+      savePromises.push(fromAccount.save().then(() => { result.mainAccount = fromAccount; }));
     }
-    // Add to destination account (To)
-    if (toAccId) {
-      const toAccount = await Account.findById(toAccId);
-      if (toAccount) {
-        const currentBal = Number(toAccount.balance) || 0;
-        toAccount.balance = currentBal + (operation === 'apply' ? amount : -amount);
-        await toAccount.save();
-      }
+    if (toAccount) {
+      const currentBal = Number(toAccount.balance) || 0;
+      toAccount.balance = currentBal + (operation === 'apply' ? amount : -amount);
+      savePromises.push(toAccount.save().then(() => { result.toAccount = toAccount; }));
+    }
+    if (savePromises.length > 0) {
+      await Promise.all(savePromises);
     }
   }
 
@@ -166,8 +170,10 @@ const adjustBalances = async (transaction, operation) => {
       }
       
       await loan.save();
+      result.loan = loan;
     }
   }
+  return result;
 };
 
 export const createTransaction = async (req, res) => {
@@ -219,14 +225,38 @@ export const createTransaction = async (req, res) => {
       transactionDate: transactionDate || new Date()
     });
 
-    // Adjust balance of the accounts
-    await adjustBalances(transaction, 'apply');
+    // Adjust balance of the accounts and reuse resolved records without re-querying DB
+    const { mainAccount, toAccount, loan } = await adjustBalances(transaction, 'apply');
 
-    // Populate account and loan details to return
-    const populatedTransaction = await Transaction.findById(transaction._id)
-      .populate('accountId', 'name type')
-      .populate('toAccountId', 'name type')
-      .populate('loanId', 'title type lenderName remainingAmount');
+    const populatedTransaction = { ...transaction };
+    if (mainAccount) {
+      populatedTransaction.accountId = {
+        _id: mainAccount._id || mainAccount.id,
+        id: mainAccount.id || mainAccount._id,
+        name: mainAccount.name,
+        type: mainAccount.type,
+        balance: mainAccount.balance
+      };
+    }
+    if (toAccount) {
+      populatedTransaction.toAccountId = {
+        _id: toAccount._id || toAccount.id,
+        id: toAccount.id || toAccount._id,
+        name: toAccount.name,
+        type: toAccount.type,
+        balance: toAccount.balance
+      };
+    }
+    if (loan) {
+      populatedTransaction.loanId = {
+        _id: loan._id || loan.id,
+        id: loan.id || loan._id,
+        title: loan.title,
+        type: loan.type,
+        lenderName: loan.lenderName,
+        remainingAmount: loan.remainingAmount
+      };
+    }
 
     res.status(201).json({
       success: true,
@@ -271,15 +301,16 @@ export const getTransactions = async (req, res) => {
       amount_asc: { amount: 1 }
     };
 
-    const transactions = await Transaction.find(query)
-      .populate('accountId', 'name type')
-      .populate('toAccountId', 'name type')
-      .populate('loanId', 'title type lenderName remainingAmount')
-      .sort(sortMap[sort] || sortMap.latest)
-      .skip(skip)
-      .limit(parseInt(limit));
-
-    const total = await Transaction.countDocuments(query);
+    const [transactions, total] = await Promise.all([
+      Transaction.find(query)
+        .populate('accountId', 'name type')
+        .populate('toAccountId', 'name type')
+        .populate('loanId', 'title type lenderName remainingAmount')
+        .sort(sortMap[sort] || sortMap.latest)
+        .skip(skip)
+        .limit(parseInt(limit)),
+      Transaction.countDocuments(query)
+    ]);
 
     res.status(200).json({
       success: true,
