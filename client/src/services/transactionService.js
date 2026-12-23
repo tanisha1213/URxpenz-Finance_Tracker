@@ -7,7 +7,8 @@ import {
   getCachedTransactions,
   applyTransactionDeltaToLocalCache,
   getStoredArray,
-  setStoredArray
+  setStoredArray,
+  syncOfflineQueue
 } from './offlineSyncService'
 
 const CACHE_KEY = 'xpenz_cached_transactions'
@@ -48,34 +49,34 @@ export const getTransactions = async (params) => {
 }
 
 export const createTransaction = async (data) => {
-  if (!isOnline()) {
-    const offlineTx = enqueueOfflineTransaction(data)
-    return {
-      data: {
-        success: true,
-        offline: true,
-        data: offlineTx,
-        message: 'Saved offline. It will automatically sync to your cloud account once reconnected.'
-      }
+  // Synchronous validation matching backend checks before local-first save
+  if (!data?.type || !data?.title?.trim() || data?.amount === undefined || Number(data.amount) <= 0 || !data?.category?.trim()) {
+    throw new Error('Please provide type, title, amount greater than zero and category')
+  }
+  if (data.type === 'transfer') {
+    if (!data.accountId || !data.toAccountId || String(data.accountId) === String(data.toAccountId)) {
+      throw new Error('Transfers require a source (From) and a different destination (To) account')
     }
   }
 
-  try {
-    const response = await API.post('/transactions', data)
-    return response
-  } catch (error) {
-    if (!error.response || !isOnline()) {
-      const offlineTx = enqueueOfflineTransaction(data)
-      return {
-        data: {
-          success: true,
-          offline: true,
-          data: offlineTx,
-          message: 'Network issue detected. Saved offline and queued for auto-sync.'
-        }
-      }
+  // True 0ms local-first save: store & deduct/add balance immediately, then sync in background
+  const offlineTx = enqueueOfflineTransaction(data)
+
+  if (isOnline()) {
+    setTimeout(() => {
+      syncOfflineQueue().catch(() => {})
+    }, 30)
+  }
+
+  return {
+    data: {
+      success: true,
+      offline: true,
+      data: offlineTx,
+      message: isOnline()
+        ? 'Transaction saved! Syncing to cloud in background.'
+        : 'Saved offline. It will automatically sync once reconnected.'
     }
-    throw error
   }
 }
 
@@ -126,13 +127,24 @@ const applyOfflineDeleteTransaction = (id) => {
   }
   setStoredArray(CACHE_KEY, cached.filter((t) => String(t._id || t.id) !== String(id)))
 
-  enqueueOfflineMutation({
-    method: 'delete',
-    url: `/transactions/${id}`,
-    entity: 'transaction',
-    action: 'delete',
-    targetId: id
-  })
+  // If this item is still sitting unsynced in the mutation queue, drop its queued create/updates instead of sending a DELETE
+  const mutQueue = getStoredArray('xpenz_offline_mutations')
+  const hasPendingCreate = mutQueue.some((m) => m.tempId === id && m.action === 'create')
+  if (hasPendingCreate) {
+    const filtered = mutQueue.filter((m) => m.tempId !== id && m.targetId !== id)
+    setStoredArray('xpenz_offline_mutations', filtered)
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('xpenz-offline-queue-updated', { detail: { count: filtered.length } }))
+    }
+  } else {
+    enqueueOfflineMutation({
+      method: 'delete',
+      url: `/transactions/${id}`,
+      entity: 'transaction',
+      action: 'delete',
+      targetId: id
+    })
+  }
 
   return {
     data: {

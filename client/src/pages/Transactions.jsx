@@ -449,7 +449,7 @@ function Transactions() {
           const updatedAccs = getCachedAccounts()
           if (updatedAccs.length > 0) setAccounts(updatedAccs)
         }
-        if (isOnline()) {
+        if (!savedTx?.isOfflinePending && isOnline()) {
           dispatch(fetchTransactions(query))
           fetchLoansAndAccounts()
         }

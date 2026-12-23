@@ -1,4 +1,4 @@
-import API from './api'
+import API, { isLikelyOnline, markNetworkOnline } from './api'
 
 const QUEUE_STORAGE_KEY = 'xpenz_offline_queue'
 const MUTATION_QUEUE_KEY = 'xpenz_offline_mutations'
@@ -50,10 +50,10 @@ export const setStoredObject = (key, obj) => {
 }
 
 /**
- * Check if the browser currently has network connectivity
+ * Check if the device currently has usable network connectivity
  */
 export const isOnline = () => {
-  return typeof navigator !== 'undefined' ? navigator.onLine : true
+  return isLikelyOnline()
 }
 
 export const getCachedAccounts = () => getStoredArray(ACCOUNTS_CACHE_KEY)
@@ -439,6 +439,9 @@ export const syncOfflineQueue = async (onProgress = null) => {
     window.dispatchEvent(new CustomEvent('xpenz-sync-started', { detail: { total: totalItems } }))
   }
 
+  const processedLegacyIds = new Set(legacyQueue.map((q) => q.tempId))
+  const processedMutationIds = new Set(mutationQueue.map((m) => m.id))
+
   // 1. Sync any legacy transaction items first
   for (let i = 0; i < legacyQueue.length; i++) {
     const item = legacyQueue[i]
@@ -462,7 +465,9 @@ export const syncOfflineQueue = async (onProgress = null) => {
       failedCount++
     }
   }
-  setStoredArray(QUEUE_STORAGE_KEY, remainingLegacy)
+  const newLegacyAddedDuringSync = getStoredArray(QUEUE_STORAGE_KEY).filter((q) => !processedLegacyIds.has(q.tempId))
+  const finalLegacy = [...remainingLegacy, ...newLegacyAddedDuringSync]
+  setStoredArray(QUEUE_STORAGE_KEY, finalLegacy)
 
   // 2. Sync ordered offline mutations (transactions, accounts, budget, loans, subscriptions, investments, insurances)
   for (let i = 0; i < mutationQueue.length; i++) {
@@ -504,14 +509,23 @@ export const syncOfflineQueue = async (onProgress = null) => {
     }
   }
 
-  setStoredArray(MUTATION_QUEUE_KEY, remainingMutations)
-  if (remainingLegacy.length === 0 && remainingMutations.length === 0) {
+  // Preserve any new offline mutations created concurrently while the loop was running
+  const newMutationsAddedDuringSync = getStoredArray(MUTATION_QUEUE_KEY).filter((m) => !processedMutationIds.has(m.id))
+  const finalMutations = [...remainingMutations, ...newMutationsAddedDuringSync]
+  setStoredArray(MUTATION_QUEUE_KEY, finalMutations)
+
+  if (finalLegacy.length === 0 && finalMutations.length === 0) {
     try { localStorage.removeItem(TEMP_ID_MAP_KEY) } catch (e) {}
   }
 
   isSyncing = false
 
-  const remainingTotal = remainingLegacy.length + remainingMutations.length
+  const remainingTotal = finalLegacy.length + finalMutations.length
+
+  // If new items arrived during sync and network is alive, immediately flush them too
+  if (newLegacyAddedDuringSync.length + newMutationsAddedDuringSync.length > 0 && failedCount === 0 && isOnline()) {
+    setTimeout(() => syncOfflineQueue(), 50)
+  }
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
@@ -543,6 +557,7 @@ export const initOfflineSyncListener = () => {
 
   window.addEventListener('online', () => {
     console.log('[OfflineSync] Connection restored. Automatically syncing pending changes...')
+    markNetworkOnline()
     window.dispatchEvent(new CustomEvent('xpenz-connection-restored'))
     triggerAutoSync()
   })

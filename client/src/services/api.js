@@ -1,27 +1,26 @@
 import axios from 'axios'
 
 export const PROD_API_URL = 'https://urxpenz-finance-tracker.vercel.app/api'
+const NETWORK_OFFLINE_COOLDOWN_MS = 12000
+
+const isNativePlatform = () =>
+  typeof window !== 'undefined' && (
+    !!window.Capacitor ||
+    window.location.protocol === 'capacitor:' ||
+    window.location.protocol === 'file:' ||
+    (window.location.hostname === 'localhost' && window.location.port !== '5173' && window.location.port !== '4173')
+  )
 
 const getBaseURL = () => {
   if (import.meta.env.VITE_API_URL) {
     return import.meta.env.VITE_API_URL
   }
 
-  // Native Capacitor Android / iOS APK detection
-  const isNativeApp = 
-    typeof window !== 'undefined' && (
-      window.Capacitor || 
-      window.location.protocol === 'capacitor:' || 
-      window.location.protocol === 'file:' ||
-      (window.location.hostname === 'localhost' && window.location.port !== '5173' && window.location.port !== '4173')
-    )
-
-  if (isNativeApp) {
+  if (isNativePlatform()) {
     return PROD_API_URL
   }
 
   // In any browser environment (whether hosted on Vercel or running locally), use relative '/api'
-  // Relative '/api' stays on the exact same origin, completely preventing any CORS preflight or cross-origin blocks
   if (typeof window !== 'undefined' && window.location && window.location.origin) {
     return '/api'
   }
@@ -29,8 +28,33 @@ const getBaseURL = () => {
   return PROD_API_URL
 }
 
+export const markNetworkOffline = () => {
+  if (typeof window !== 'undefined') {
+    window.__xpenzLastNetFailAt = Date.now()
+  }
+}
+
+export const markNetworkOnline = () => {
+  if (typeof window !== 'undefined') {
+    window.__xpenzLastNetFailAt = 0
+  }
+}
+
+export const isLikelyOnline = () => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false
+  }
+  if (typeof window !== 'undefined' && window.__xpenzLastNetFailAt) {
+    if (Date.now() - window.__xpenzLastNetFailAt < NETWORK_OFFLINE_COOLDOWN_MS) {
+      return false
+    }
+  }
+  return true
+}
+
 const API = axios.create({
-  baseURL: getBaseURL()
+  baseURL: getBaseURL(),
+  timeout: 4500
 })
 
 API.interceptors.request.use((config) => {
@@ -42,17 +66,30 @@ API.interceptors.request.use((config) => {
 })
 
 API.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    markNetworkOnline()
+    return response
+  },
   async (error) => {
     const originalRequest = error.config
 
-    // Failover for local development ONLY: if local port 5000 is not running, retry against production backend
+    // Track network/timeout failures so subsequent calls skip hanging and use offline mode immediately
+    if (!error.response || error.code === 'ECONNABORTED' || error.code === 'ERR_NETWORK') {
+      markNetworkOffline()
+    }
+
+    // Failover ONLY for local browser Vite dev server (5173/4173), NEVER for Capacitor Android localhost
+    const isLocalViteDev =
+      typeof window !== 'undefined' &&
+      !isNativePlatform() &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+      (window.location.port === '5173' || window.location.port === '4173')
+
     if (
+      isLocalViteDev &&
       originalRequest &&
       !originalRequest._retry &&
       (!error.response || error.response.status >= 502) &&
-      typeof window !== 'undefined' &&
-      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
       !originalRequest.url?.startsWith('http')
     ) {
       originalRequest._retry = true

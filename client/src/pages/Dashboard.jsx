@@ -421,8 +421,8 @@ function Dashboard() {
           }
         }
 
-        // Reconcile silently in background when online without blocking UI
-        if (isOnline()) {
+        // Reconcile from server only if not queued via background offline sync (which triggers loadDashboard on xpenz-offline-synced)
+        if (!savedTx?.isOfflinePending && isOnline()) {
           loadDashboard()
           fetchLoans()
         }
