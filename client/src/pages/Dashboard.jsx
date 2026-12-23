@@ -381,8 +381,10 @@ function Dashboard() {
         setShowForm(false)
         setForm(emptyForm)
         const response = await getDashboardSummary()
-        const newSum = response.data.data;
-        setSummary(newSum);
+        const newSum = response?.data?.data || getCachedSummary();
+        if (newSum) {
+          setSummary({ ...DEFAULT_SUMMARY, ...newSum });
+        }
         if (newSum && Number(newSum.dailyBudget) > 0 && Number(newSum.todaySpent) > Number(newSum.dailyBudget)) {
           const diff = Number(newSum.todaySpent) - Number(newSum.dailyBudget);
           triggerPopup({

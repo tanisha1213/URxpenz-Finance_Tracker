@@ -185,73 +185,97 @@ export const applyTransactionDeltaToLocalCache = (txData, syntheticTx = null, si
     setStoredArray(ACCOUNTS_CACHE_KEY, updatedAccounts)
   }
 
-  // 2. Update cached dashboard summary
-  const summary = getCachedSummary()
-  if (summary && typeof summary === 'object') {
-    const nextSummary = { ...summary }
-    const summaryAccounts = applyAccountDelta(
-      Array.isArray(summary.accounts) && summary.accounts.length > 0 ? summary.accounts : updatedAccounts
-    )
+  // 2. Update cached dashboard summary (initialize baseline if cache wasn't populated yet)
+  const existingSummary = getCachedSummary()
+  const baseAccounts =
+    Array.isArray(existingSummary?.accounts) && existingSummary.accounts.length > 0
+      ? existingSummary.accounts
+      : cachedAccounts
+  const baseTotalFromAccounts = Array.isArray(baseAccounts)
+    ? baseAccounts.reduce((s, a) => s + (Number(a.balance) || 0), 0)
+    : 0
 
-    if (Array.isArray(summaryAccounts) && summaryAccounts.length > 0) {
-      nextSummary.accounts = summaryAccounts
-      nextSummary.totalBalance = summaryAccounts.reduce((s, a) => s + (Number(a.balance) || 0), 0)
-      nextSummary.cashBalance = summaryAccounts
-        .filter((a) => a.type === 'cash')
-        .reduce((s, a) => s + (Number(a.balance) || 0), 0)
-      nextSummary.bankBalance = summaryAccounts
-        .filter((a) => a.type === 'bank')
-        .reduce((s, a) => s + (Number(a.balance) || 0), 0)
-    } else {
-      const curTotal = Number(nextSummary.totalBalance) || 0
-      if (type === 'income') nextSummary.totalBalance = curTotal + amount
-      else if (type === 'expense') nextSummary.totalBalance = curTotal - amount
-    }
-
-    if (type === 'income') {
-      nextSummary.totalIncome = Math.max(0, (Number(nextSummary.totalIncome) || 0) + amount)
-      nextSummary.savings = (Number(nextSummary.totalIncome) || 0) - (Number(nextSummary.totalExpense) || 0)
-    } else if (type === 'expense') {
-      nextSummary.totalExpense = Math.max(0, (Number(nextSummary.totalExpense) || 0) + amount)
-      nextSummary.savings = (Number(nextSummary.totalIncome) || 0) - (Number(nextSummary.totalExpense) || 0)
-      if (Number(nextSummary.monthlyBudget) > 0) {
-        nextSummary.budgetRemaining = Number(nextSummary.monthlyBudget) - Number(nextSummary.totalExpense)
+  const summary = existingSummary && typeof existingSummary === 'object'
+    ? existingSummary
+    : {
+        totalIncome: 0,
+        totalExpense: 0,
+        savings: 0,
+        totalBalance: baseTotalFromAccounts,
+        cashBalance: 0,
+        bankBalance: 0,
+        accounts: baseAccounts || [],
+        monthlyBudget: 0,
+        budgetRemaining: 0,
+        dailyBudget: 0,
+        todaySpent: 0,
+        todayRemaining: 0,
+        todaySaved: 0,
+        isOverspentToday: false,
+        recentTransactions: []
       }
 
-      const txDate = txData.transactionDate ? new Date(txData.transactionDate) : new Date()
-      const now = new Date()
-      const isToday =
-        txDate.getFullYear() === now.getFullYear() &&
-        txDate.getMonth() === now.getMonth() &&
-        txDate.getDate() === now.getDate()
+  const nextSummary = { ...summary }
+  const summaryAccounts = applyAccountDelta(
+    Array.isArray(summary.accounts) && summary.accounts.length > 0 ? summary.accounts : updatedAccounts
+  )
 
-      if (isToday && Number(nextSummary.dailyBudget) > 0) {
-        nextSummary.todaySpent = Math.max(0, (Number(nextSummary.todaySpent) || 0) + amount)
-        nextSummary.todayRemaining = Number(nextSummary.dailyBudget) - nextSummary.todaySpent
-        nextSummary.todaySaved = nextSummary.todaySpent <= Number(nextSummary.dailyBudget)
-          ? Math.max(0, Number(nextSummary.dailyBudget) - nextSummary.todaySpent)
-          : 0
-        nextSummary.isOverspentToday = nextSummary.todaySpent > Number(nextSummary.dailyBudget)
-      }
-    }
-
-    if (syntheticTx) {
-      const prevRecent = Array.isArray(nextSummary.recentTransactions) ? nextSummary.recentTransactions : []
-      if (sign === 1) {
-        nextSummary.recentTransactions = [
-          syntheticTx,
-          ...prevRecent.filter((t) => (t._id || t.id) !== (syntheticTx._id || syntheticTx.id))
-        ].slice(0, 5)
-      } else {
-        nextSummary.recentTransactions = prevRecent.filter((t) => (t._id || t.id) !== (syntheticTx._id || syntheticTx.id))
-      }
-    }
-
-    setStoredObject(SUMMARY_CACHE_KEY, nextSummary)
-    return nextSummary
+  if (Array.isArray(summaryAccounts) && summaryAccounts.length > 0) {
+    nextSummary.accounts = summaryAccounts
+    nextSummary.totalBalance = summaryAccounts.reduce((s, a) => s + (Number(a.balance) || 0), 0)
+    nextSummary.cashBalance = summaryAccounts
+      .filter((a) => a.type === 'cash')
+      .reduce((s, a) => s + (Number(a.balance) || 0), 0)
+    nextSummary.bankBalance = summaryAccounts
+      .filter((a) => a.type === 'bank')
+      .reduce((s, a) => s + (Number(a.balance) || 0), 0)
+  } else {
+    const curTotal = Number(nextSummary.totalBalance) || 0
+    if (type === 'income') nextSummary.totalBalance = curTotal + amount
+    else if (type === 'expense') nextSummary.totalBalance = curTotal - amount
   }
 
-  return null
+  if (type === 'income') {
+    nextSummary.totalIncome = Math.max(0, (Number(nextSummary.totalIncome) || 0) + amount)
+    nextSummary.savings = (Number(nextSummary.totalIncome) || 0) - (Number(nextSummary.totalExpense) || 0)
+  } else if (type === 'expense') {
+    nextSummary.totalExpense = Math.max(0, (Number(nextSummary.totalExpense) || 0) + amount)
+    nextSummary.savings = (Number(nextSummary.totalIncome) || 0) - (Number(nextSummary.totalExpense) || 0)
+    if (Number(nextSummary.monthlyBudget) > 0) {
+      nextSummary.budgetRemaining = Number(nextSummary.monthlyBudget) - Number(nextSummary.totalExpense)
+    }
+
+    const txDate = txData.transactionDate ? new Date(txData.transactionDate) : new Date()
+    const now = new Date()
+    const isToday =
+      txDate.getFullYear() === now.getFullYear() &&
+      txDate.getMonth() === now.getMonth() &&
+      txDate.getDate() === now.getDate()
+
+    if (isToday && Number(nextSummary.dailyBudget) > 0) {
+      nextSummary.todaySpent = Math.max(0, (Number(nextSummary.todaySpent) || 0) + amount)
+      nextSummary.todayRemaining = Number(nextSummary.dailyBudget) - nextSummary.todaySpent
+      nextSummary.todaySaved = nextSummary.todaySpent <= Number(nextSummary.dailyBudget)
+        ? Math.max(0, Number(nextSummary.dailyBudget) - nextSummary.todaySpent)
+        : 0
+      nextSummary.isOverspentToday = nextSummary.todaySpent > Number(nextSummary.dailyBudget)
+    }
+  }
+
+  if (syntheticTx) {
+    const prevRecent = Array.isArray(nextSummary.recentTransactions) ? nextSummary.recentTransactions : []
+    if (sign === 1) {
+      nextSummary.recentTransactions = [
+        syntheticTx,
+        ...prevRecent.filter((t) => (t._id || t.id) !== (syntheticTx._id || syntheticTx.id))
+      ].slice(0, 5)
+    } else {
+      nextSummary.recentTransactions = prevRecent.filter((t) => (t._id || t.id) !== (syntheticTx._id || syntheticTx.id))
+    }
+  }
+
+  setStoredObject(SUMMARY_CACHE_KEY, nextSummary)
+  return nextSummary
 }
 
 /**
@@ -260,17 +284,15 @@ export const applyTransactionDeltaToLocalCache = (txData, syntheticTx = null, si
 export const syncAccountsIntoSummaryCache = (accountsList) => {
   if (!Array.isArray(accountsList)) return
   setStoredArray(ACCOUNTS_CACHE_KEY, accountsList)
-  const summary = getCachedSummary()
-  if (summary && typeof summary === 'object') {
-    const nextSummary = {
-      ...summary,
-      accounts: accountsList,
-      totalBalance: accountsList.reduce((s, a) => s + (Number(a.balance) || 0), 0),
-      cashBalance: accountsList.filter((a) => a.type === 'cash').reduce((s, a) => s + (Number(a.balance) || 0), 0),
-      bankBalance: accountsList.filter((a) => a.type === 'bank').reduce((s, a) => s + (Number(a.balance) || 0), 0)
-    }
-    setStoredObject(SUMMARY_CACHE_KEY, nextSummary)
+  const summary = getCachedSummary() || {}
+  const nextSummary = {
+    ...summary,
+    accounts: accountsList,
+    totalBalance: accountsList.reduce((s, a) => s + (Number(a.balance) || 0), 0),
+    cashBalance: accountsList.filter((a) => a.type === 'cash').reduce((s, a) => s + (Number(a.balance) || 0), 0),
+    bankBalance: accountsList.filter((a) => a.type === 'bank').reduce((s, a) => s + (Number(a.balance) || 0), 0)
   }
+  setStoredObject(SUMMARY_CACHE_KEY, nextSummary)
 }
 
 /**

@@ -4,6 +4,7 @@ import { formatCurrency } from '../utils/format'
 import { FiPlus, FiEdit2, FiTrash2, FiCreditCard, FiDollarSign, FiCheck, FiX, FiInfo } from 'react-icons/fi'
 import { useLanguage } from '../context/LanguageContext'
 import { useSubscription } from '../context/SubscriptionContext'
+import { syncAccountsIntoSummaryCache } from '../services/offlineSyncService'
 
 const POPULAR_BANKS = [
   'State Bank of India (SBI)',
@@ -152,8 +153,10 @@ function Balance() {
       setMessage('Bank account added successfully.')
       if (res?.data?.data) {
         setAccounts((prev) => {
-          const updated = [...prev, res.data.data]
-          localStorage.setItem('xpenz_cached_accounts', JSON.stringify(updated))
+          const updated = prev.some((a) => (a._id || a.id) === (res.data.data._id || res.data.data.id))
+            ? prev
+            : [...prev, res.data.data]
+          syncAccountsIntoSummaryCache(updated)
           return updated
         })
       }
@@ -181,11 +184,11 @@ function Balance() {
       setMessage('Account updated successfully.')
       setAccounts((prev) => {
         const updated = prev.map((a) =>
-          a._id === selectedAccount._id
+          (a._id || a.id) === (selectedAccount._id || selectedAccount.id)
             ? { ...a, name: formData.name, balance: Number(formData.balance) || 0 }
             : a
         )
-        localStorage.setItem('xpenz_cached_accounts', JSON.stringify(updated))
+        syncAccountsIntoSummaryCache(updated)
         return updated
       })
       fetchAccounts(true)
@@ -202,8 +205,8 @@ function Balance() {
       await deleteBankAccount(selectedAccount._id)
       setMessage('Bank account and all associated transactions deleted successfully.')
       setAccounts((prev) => {
-        const updated = prev.filter((a) => a._id !== selectedAccount._id)
-        localStorage.setItem('xpenz_cached_accounts', JSON.stringify(updated))
+        const updated = prev.filter((a) => (a._id || a.id) !== (selectedAccount._id || selectedAccount.id))
+        syncAccountsIntoSummaryCache(updated)
         return updated
       })
       fetchAccounts(true)
