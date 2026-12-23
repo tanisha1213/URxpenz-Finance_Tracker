@@ -13,6 +13,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(PlayBillingPlugin.class);
         super.onCreate(savedInstanceState);
 
         // If the webview layout failed to inflate, BridgeActivity loaded R.layout.no_webview

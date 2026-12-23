@@ -223,12 +223,157 @@ export const subscribePlan = async (req, res) => {
   });
 };
 
+const activateProSubscription = async (reqUserId, planId, expiresAtDate) => {
+  const user = await User.findById(reqUserId);
+  if (!user) {
+    const err = new Error('User not found');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const expiresIso = expiresAtDate.toISOString();
+
+  saveStoredSubscription(reqUserId, {
+    subscriptionTier: 'pro',
+    subscriptionPlan: planId,
+    subscriptionExpiresAt: expiresIso
+  });
+
+  try {
+    await supabase
+      .from('users')
+      .update({
+        subscriptionTier: 'pro',
+        subscriptionPlan: planId,
+        subscriptionExpiresAt: expiresIso
+      })
+      .eq('id', reqUserId);
+  } catch (e) {
+    // Ignored if column missing
+  }
+
+  user.subscriptionTier = 'pro';
+  user.subscriptionPlan = planId;
+  user.subscriptionExpiresAt = expiresIso;
+
+  return getUserSubscription(user);
+};
+
+const getGooglePlayAccessToken = async () => {
+  let clientEmail = process.env.GOOGLE_PLAY_CLIENT_EMAIL;
+  let privateKey = process.env.GOOGLE_PLAY_PRIVATE_KEY;
+
+  if (process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON) {
+    const parsed = JSON.parse(process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON);
+    clientEmail = parsed.client_email;
+    privateKey = parsed.private_key;
+  }
+
+  if (!clientEmail || !privateKey) {
+    return null;
+  }
+
+  privateKey = privateKey.replace(/\\n/g, '\n');
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const claim = Buffer.from(JSON.stringify({
+    iss: clientEmail,
+    scope: 'https://www.googleapis.com/auth/androidpublisher',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: nowSec,
+    exp: nowSec + 3600
+  })).toString('base64url');
+
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(`${header}.${claim}`);
+  const signature = signer.sign(privateKey, 'base64url');
+  const jwt = `${header}.${claim}.${signature}`;
+
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion: jwt
+    })
+  });
+  const tokenData = await tokenRes.json();
+  if (!tokenRes.ok || !tokenData.access_token) {
+    throw new Error(tokenData.error_description || 'Google Play OAuth token exchange failed');
+  }
+  return tokenData.access_token;
+};
+
 /**
- * Verify Google Play Store in-app purchase (for Play Store release)
+ * Verify Google Play Store subscription purchase via Google Play Developer API
  */
 export const verifyGooglePlayPurchase = async (req, res) => {
-  return res.status(503).json({
-    success: false,
-    message: 'Google Play In-App Billing is currently being configured in the Play Console. You are currently enjoying your 60-day Free Trial with all features unlocked.'
-  });
+  try {
+    const { planId, productId, purchaseToken, packageName } = req.body;
+    const plan = SUBSCRIPTION_PLANS[planId];
+
+    if (!plan || !purchaseToken) {
+      return res.status(400).json({
+        success: false,
+        message: 'Incomplete Google Play purchase payload.'
+      });
+    }
+
+    const accessToken = await getGooglePlayAccessToken();
+    if (!accessToken) {
+      return res.status(503).json({
+        success: false,
+        message: 'Google Play Developer API credentials (GOOGLE_PLAY_SERVICE_ACCOUNT_JSON) are not configured on the server yet.'
+      });
+    }
+
+    const pkg = packageName || 'com.urxpenz.app';
+    const verifyUrl = `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(pkg)}/purchases/subscriptionsv2/tokens/${encodeURIComponent(purchaseToken)}`;
+    const verifyRes = await fetch(verifyUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    const subData = await verifyRes.json();
+
+    if (!verifyRes.ok) {
+      throw new Error(subData.error?.message || 'Google Play receipt verification failed.');
+    }
+
+    const state = subData.subscriptionState;
+    const validStates = ['SUBSCRIPTION_STATE_ACTIVE', 'SUBSCRIPTION_STATE_IN_GRACE_PERIOD'];
+    if (!validStates.includes(state)) {
+      return res.status(400).json({
+        success: false,
+        message: `Subscription is not active (state: ${state || 'unknown'}).`
+      });
+    }
+
+    const lineItem = Array.isArray(subData.lineItems)
+      ? (subData.lineItems.find((li) => !productId || li.productId === productId) || subData.lineItems[0])
+      : null;
+
+    const expiryTime = lineItem?.expiryTime ? new Date(lineItem.expiryTime) : new Date(Date.now() + plan.durationDays * 24 * 60 * 60 * 1000);
+    if (expiryTime <= new Date()) {
+      return res.status(400).json({
+        success: false,
+        message: 'This Google Play subscription has expired.'
+      });
+    }
+
+    const subscription = await activateProSubscription(req.userId, plan.id, expiryTime);
+    const user = await User.findById(req.userId);
+    const referral = getUserReferralData(req.userId, user?.name);
+
+    return res.status(200).json({
+      success: true,
+      message: `Google Play subscription verified! ${plan.name} is active until ${expiryTime.toLocaleDateString('en-IN')}.`,
+      subscription,
+      referral
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || 'Google Play purchase verification failed.'
+    });
+  }
 };

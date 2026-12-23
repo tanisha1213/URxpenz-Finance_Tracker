@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { useSelector } from 'react-redux';
 import { useSubscription } from '../../context/SubscriptionContext';
-import { createPaymentOrder, verifyPaymentSignature } from '../../services/billingService';
-import { Capacitor } from '@capacitor/core';
+import { createPaymentOrder, verifyPaymentSignature, verifyPlayStorePurchase } from '../../services/billingService';
+import { Capacitor, registerPlugin } from '@capacitor/core';
+
+const PlayBilling = registerPlugin('PlayBilling');
 import {
   FiCheck,
   FiX,
@@ -101,12 +103,40 @@ export default function UpgradeModal() {
     }
     setErrorMsg('');
 
-    // If native Android (Google Play Store release)
+    // If native Android (Google Play Billing)
     if (isNative) {
-      if (isTrial) {
-        setErrorMsg('You currently have full Pro access on your active Free Trial! In-app renewals will open before your trial period concludes.');
-      } else {
-        setErrorMsg('In-app subscriptions are being enabled in Google Play. Please refer friends for extended trial or contact urxpenz.help@gmail.com.');
+      setLoading(true);
+      try {
+        const purchase = await PlayBilling.purchaseSubscription({
+          productId: selectedPlan.playStoreId
+        });
+        setStep('processing');
+        setProcessingStatus('Verifying your Google Play subscription...');
+        await verifyPlayStorePurchase({
+          planId: selectedPlanId,
+          productId: purchase.productId || selectedPlan.playStoreId,
+          purchaseToken: purchase.purchaseToken,
+          orderId: purchase.orderId,
+          packageName: purchase.packageName
+        });
+        await refreshSubscription();
+        setSuccessReceipt({
+          receiptId: purchase.orderId || `GPA_${Date.now().toString(36).toUpperCase()}`,
+          planName: selectedPlan.name,
+          amount: finalPrice,
+          method: 'Google Play Billing',
+          timestamp: new Date().toLocaleString('en-IN')
+        });
+        setStep('success');
+      } catch (playErr) {
+        setStep('select_plan');
+        setErrorMsg(
+          playErr?.response?.data?.message ||
+            playErr?.message ||
+            'Unable to start Google Play checkout. Please try again.'
+        );
+      } finally {
+        setLoading(false);
       }
       return;
     }
@@ -193,6 +223,45 @@ export default function UpgradeModal() {
         err.response?.data?.message ||
           'Payment gateway could not be reached. All features are currently active during your free trial!'
       );
+    }
+  };
+
+  const handleRestorePlayPurchases = async () => {
+    if (!isNative) return;
+    setErrorMsg('');
+    setLoading(true);
+    try {
+      const result = await PlayBilling.queryPurchases();
+      const purchases = result?.purchases || [];
+      if (purchases.length === 0) {
+        setErrorMsg('No active Google Play subscriptions found for this Google account.');
+        return;
+      }
+      const latest = purchases[0];
+      const matchedPlan = PLANS.find((p) => p.playStoreId === latest.productId) || selectedPlan;
+      setStep('processing');
+      setProcessingStatus('Restoring your Google Play subscription...');
+      await verifyPlayStorePurchase({
+        planId: matchedPlan.id,
+        productId: latest.productId,
+        purchaseToken: latest.purchaseToken,
+        orderId: latest.orderId,
+        packageName: latest.packageName
+      });
+      await refreshSubscription();
+      setSuccessReceipt({
+        receiptId: latest.orderId || 'PLAY_RESTORED',
+        planName: matchedPlan.name,
+        amount: calculatePrice(matchedPlan.price),
+        method: 'Google Play Restore',
+        timestamp: new Date().toLocaleString('en-IN')
+      });
+      setStep('success');
+    } catch (err) {
+      setStep('select_plan');
+      setErrorMsg(err?.response?.data?.message || err?.message || 'Failed to restore Google Play purchase.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -486,6 +555,18 @@ export default function UpgradeModal() {
                 ? 'Your 60-day trial gives you complete Pro access. No credit card required.'
                 : 'Basic tier includes 1 bank account, 1 loan, and 2 subscriptions.'}
             </p>
+            {isNative && (
+              <div className="mt-2 text-center">
+                <button
+                  type="button"
+                  onClick={handleRestorePlayPurchases}
+                  disabled={loading}
+                  className="text-[11px] font-semibold text-indigo-600 dark:text-purple-400 hover:underline cursor-pointer"
+                >
+                  Already subscribed on Google Play? Restore purchase
+                </button>
+              </div>
+            )}
           </div>
         )}
 
