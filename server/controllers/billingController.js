@@ -78,10 +78,18 @@ export const createRazorpayOrder = async (req, res) => {
       });
     }
 
+    const amountPaise = Math.round(finalPrice * 100);
+    if (amountPaise < 100) {
+      return res.status(400).json({
+        success: false,
+        message: 'Minimum order amount is ₹1 (100 paise).'
+      });
+    }
+
     // Call Razorpay API to generate order
     const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
     const orderData = {
-      amount: finalPrice * 100, // Amount in paise (discounted)
+      amount: amountPaise, // Amount in paise (discounted)
       currency: 'INR',
       receipt: `rcpt_${req.userId.slice(0, 8)}_${Date.now().toString().slice(-6)}`,
       notes: {
@@ -106,19 +114,24 @@ export const createRazorpayOrder = async (req, res) => {
     const order = await response.json();
 
     if (!response.ok) {
-      throw new Error(order.error?.description || 'Razorpay order creation failed');
+      const apiErr = new Error(order.error?.description || 'Razorpay order creation failed');
+      apiErr.statusCode = response.status === 401 ? 401 : 500;
+      throw apiErr;
     }
 
     return res.status(200).json({
       success: true,
       isDemoMode: false,
+      order_id: order.id,
+      amount: order.amount,
+      currency: order.currency,
       order,
       keyId,
       plan,
       pricing
     });
   } catch (error) {
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || 'Failed to create payment order'
     });
@@ -150,7 +163,13 @@ export const verifyRazorpayPayment = async (req, res) => {
       .update(`${razorpay_order_id}|${razorpay_payment_id}`)
       .digest('hex');
 
-    if (generatedSignature !== razorpay_signature) {
+    const expectedBuf = Buffer.from(generatedSignature, 'utf8');
+    const actualBuf = Buffer.from(String(razorpay_signature), 'utf8');
+    const signaturesMatch =
+      expectedBuf.length === actualBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, actualBuf);
+
+    if (!signaturesMatch) {
       return res.status(400).json({
         success: false,
         message: 'Payment verification failed: Invalid cryptographic signature.'
