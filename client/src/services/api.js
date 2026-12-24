@@ -62,6 +62,17 @@ API.interceptors.request.use((config) => {
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
   }
+
+  // Give cold-start/external-API routes generous timeouts while keeping 4.5s for offline-first CRUD
+  const reqUrl = config.url || ''
+  if (!config.timeout || config.timeout === 4500) {
+    if (reqUrl.includes('/billing') || reqUrl.includes('/ai')) {
+      config.timeout = 25000
+    } else if (reqUrl.includes('/auth') || reqUrl.includes('/referral') || reqUrl.includes('/reports')) {
+      config.timeout = 15000
+    }
+  }
+
   return config
 })
 
@@ -101,7 +112,7 @@ API.interceptors.response.use(
       }
     }
 
-    if (error.response?.status === 401) {
+    if (error.response?.status === 401 && !error.response?.data?.isGatewayError) {
       localStorage.removeItem('token')
       localStorage.removeItem('user')
       const path = window.location.pathname

@@ -116,6 +116,7 @@ export const createRazorpayOrder = async (req, res) => {
     if (!response.ok) {
       const apiErr = new Error(order.error?.description || 'Razorpay order creation failed');
       apiErr.statusCode = response.status === 401 ? 401 : 500;
+      apiErr.isGatewayError = true;
       throw apiErr;
     }
 
@@ -133,6 +134,7 @@ export const createRazorpayOrder = async (req, res) => {
   } catch (error) {
     return res.status(error.statusCode || 500).json({
       success: false,
+      ...(error.isGatewayError ? { isGatewayError: true } : {}),
       message: error.message || 'Failed to create payment order'
     });
   }
