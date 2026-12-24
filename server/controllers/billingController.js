@@ -25,8 +25,8 @@ export const getSubscriptionStatus = async (req, res) => {
       plans: SUBSCRIPTION_PLANS,
       limits: BASIC_TIER_LIMITS,
       paymentConfig: {
-        razorpayKeyId: process.env.RAZORPAY_KEY_ID || null,
-        isLive: !!(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET)
+        razorpayKeyId: process.env.RAZORPAY_KEY_ID?.trim() || null,
+        isLive: !!(process.env.RAZORPAY_KEY_ID?.trim() && process.env.RAZORPAY_KEY_SECRET?.trim())
       }
     });
   } catch (error) {
@@ -65,8 +65,8 @@ export const createRazorpayOrder = async (req, res) => {
       discountAmount
     };
 
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    const keyId = process.env.RAZORPAY_KEY_ID?.trim();
+    const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
 
     if (!keyId || !keySecret) {
       return res.status(200).json({
@@ -152,7 +152,7 @@ export const verifyRazorpayPayment = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid plan' });
     }
 
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
     if (!keySecret || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
       return res.status(400).json({
         success: false,
