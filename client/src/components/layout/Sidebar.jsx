@@ -5,6 +5,7 @@ import { FiLayout, FiDollarSign, FiPieChart, FiTrendingUp, FiUser, FiLogOut, FiC
 import { useTheme } from '../../context/ThemeContext'
 import { useLanguage } from '../../context/LanguageContext'
 import { useSubscription } from '../../context/SubscriptionContext'
+import { getPlanLabel, getRemainingDays, formatPlanDate } from '../../utils/subscriptionPlans'
 import logoLight from '../../assets/logo-light.png'
 import logoDark from '../../assets/logo-dark.png'
 
@@ -14,7 +15,10 @@ function Sidebar() {
   const navigate = useNavigate()
   const { theme } = useTheme()
   const { t } = useLanguage()
-  const { tier, isTrial, trialDaysRemaining, openUpgradeModal } = useSubscription()
+  const { tier, isTrial, trialDaysRemaining, daysRemaining, plan, planName, expiresAt, openUpgradeModal } = useSubscription()
+  const activePlanLabel = planName || getPlanLabel(plan)
+  const proDaysLeft = daysRemaining || getRemainingDays(expiresAt)
+  const proValidUntil = formatPlanDate(expiresAt)
 
   const navItems = [
     { labelKey: 'dashboard', path: '/dashboard', icon: FiLayout },
@@ -115,9 +119,29 @@ function Sidebar() {
             </button>
           </div>
         ) : (
-          <div className="p-2.5 rounded-xl bg-emerald-950/30 border border-emerald-500/20 text-emerald-300 flex items-center justify-between text-xs font-bold">
-            <span className="flex items-center gap-1.5"><FiAward className="w-4 h-4 text-emerald-400" /> Pro Member</span>
-            <button onClick={() => openUpgradeModal()} className="text-[10px] text-emerald-400 hover:underline cursor-pointer">Manage</button>
+          <div className="p-3 rounded-2xl bg-emerald-950/35 border border-emerald-500/30 text-emerald-300 shadow-sm">
+            <div className="flex items-center justify-between text-xs font-bold">
+              <span className="flex items-center gap-1.5 text-emerald-300">
+                <FiAward className="w-4 h-4 text-emerald-400" />
+                {activePlanLabel}
+              </span>
+              {proDaysLeft > 0 && (
+                <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/20 text-[10px] text-emerald-200">
+                  {proDaysLeft}d left
+                </span>
+              )}
+            </div>
+            <div className="mt-1.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] text-emerald-200/80 truncate">
+                {proValidUntil ? `Valid till ${proValidUntil}` : 'Active Pro Member'}
+              </span>
+              <button
+                onClick={() => openUpgradeModal()}
+                className="text-[11px] font-semibold text-emerald-400 hover:underline shrink-0 cursor-pointer"
+              >
+                Manage
+              </button>
+            </div>
           </div>
         )}
       </div>

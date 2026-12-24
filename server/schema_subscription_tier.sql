@@ -8,6 +8,7 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS "subscriptionPlan" TEXT DEFAULT 'basi
 ALTER TABLE users ADD COLUMN IF NOT EXISTS "subscriptionExpiresAt" TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS "trialEndDate" TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS "hasReferralBonus" BOOLEAN DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS "subscriptionHistory" JSONB DEFAULT '[]'::jsonb;
 
 -- Optional performance indices
 CREATE INDEX IF NOT EXISTS idx_users_subscription_tier ON users("subscriptionTier");

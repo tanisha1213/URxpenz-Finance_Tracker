@@ -12,6 +12,7 @@ import {
 import { useLanguage } from '../context/LanguageContext'
 import { useNotification } from '../context/NotificationContext'
 import { useSubscription } from '../context/SubscriptionContext'
+import { getPlanLabel, getRemainingDays, formatPlanDate } from '../utils/subscriptionPlans'
 import { getReferralStats } from '../services/referralService'
 
 function Profile() {
@@ -34,10 +35,18 @@ function Profile() {
     tier,
     isTrial,
     trialDaysRemaining,
+    daysRemaining,
+    plan,
+    planName,
+    expiresAt,
+    history,
     isPro,
     limits,
     openUpgradeModal
   } = useSubscription()
+  const activePlanLabel = planName || getPlanLabel(plan)
+  const proDaysLeft = daysRemaining || getRemainingDays(expiresAt)
+  const proValidUntil = formatPlanDate(expiresAt)
   const { user } = useSelector(state => state.auth)
   const [profile, setProfile] = useState({ name: '', email: '' })
   const [passwords, setPasswords] = useState({ currentPassword: '', newPassword: '' })
@@ -255,9 +264,16 @@ function Profile() {
                     Basic tier (Free)
                   </span>
                 ) : (
-                  <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400">
-                    Pro member
-                  </span>
+                  <>
+                    <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400">
+                      Pro • {activePlanLabel}
+                    </span>
+                    {proValidUntil && (
+                      <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-indigo-500/10 border border-indigo-500/20 text-indigo-600 dark:text-indigo-300">
+                        Active till {proValidUntil}{proDaysLeft > 0 ? ` (${proDaysLeft}d left)` : ''}
+                      </span>
+                    )}
+                  </>
                 )}
                 {discountPercent > 0 && (
                   <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400">
@@ -306,6 +322,55 @@ function Profile() {
             <span className="font-semibold text-slate-800 dark:text-slate-200">{isPro ? 'Full access' : 'Basic only'}</span>
           </div>
         </div>
+
+        {/* Purchase / Plan History */}
+        {history.length > 0 && (
+          <div className="mt-4 pt-4 border-t border-slate-100 dark:border-[#222634] space-y-2">
+            <h4 className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Plans purchased so far ({history.length})
+            </h4>
+            <div className="space-y-2">
+              {history.map((item, idx) => {
+                const isLatestActive = idx === 0 && tier === 'pro'
+                return (
+                  <div
+                    key={item.id || idx}
+                    className="p-3 rounded-xl bg-slate-50 dark:bg-[#191c26] border border-slate-200 dark:border-[#222634] flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          {item.planName || getPlanLabel(item.planId)}
+                        </span>
+                        {isLatestActive && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">
+                            Active
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        Purchased {formatPlanDate(item.purchasedAt)} via {item.gateway || 'Verified'}
+                        {item.expiresAt ? ` • Valid till ${formatPlanDate(item.expiresAt)}` : ''}
+                      </p>
+                    </div>
+                    {item.amountPaid != null && (
+                      <div className="text-right shrink-0">
+                        <span className="font-mono font-bold text-slate-900 dark:text-white">
+                          ₹{item.amountPaid}
+                        </span>
+                        {item.discountPercent > 0 && (
+                          <span className="block text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+                            {item.discountPercent}% referral off
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Referral program */}

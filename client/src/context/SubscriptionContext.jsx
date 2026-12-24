@@ -41,14 +41,16 @@ export function SubscriptionProvider({ children }) {
         }
       }
     } catch (err) {
-      // If endpoint fails or offline, compute fallback from user creation date
-      if (user?.createdAt) {
+      // If endpoint fails or offline, preserve active cached Pro plan or compute trial fallback
+      const now = new Date();
+      if (user?.subscription?.tier === 'pro' && user?.subscription?.expiresAt && new Date(user.subscription.expiresAt) > now) {
+        setSubscription(user.subscription);
+      } else if (user?.createdAt) {
         const createdAt = new Date(user.createdAt);
         const trialDays = (user.hasReferralBonus || user.referral?.hasReferralBonus) ? 70 : 60;
         const trialEnd = user.subscription?.trialEndDate
           ? new Date(user.subscription.trialEndDate)
           : new Date(createdAt.getTime() + trialDays * 24 * 60 * 60 * 1000);
-        const now = new Date();
         const isTrialActive = now < trialEnd;
         const remaining = isTrialActive
           ? Math.max(0, Math.ceil((trialEnd - now) / (1000 * 60 * 60 * 24)))
@@ -59,7 +61,12 @@ export function SubscriptionProvider({ children }) {
           isPro: isTrialActive,
           isTrial: isTrialActive,
           trialDaysRemaining: remaining,
+          daysRemaining: remaining,
           trialEndDate: trialEnd.toISOString(),
+          plan: isTrialActive ? `${trialDays}_day_trial` : 'basic',
+          planName: isTrialActive ? `${trialDays}-Day Free Trial` : 'Basic Plan',
+          expiresAt: isTrialActive ? trialEnd.toISOString() : null,
+          history: user?.subscription?.history || [],
           limits: isTrialActive
             ? { maxAccounts: 9999, maxLoans: 9999, maxSubscriptions: 9999 }
             : { maxAccounts: 1, maxLoans: 1, maxSubscriptions: 2 }
@@ -135,6 +142,11 @@ export function SubscriptionProvider({ children }) {
         isPro: subscription?.isPro !== false,
         isTrial: !!subscription?.isTrial,
         trialDaysRemaining: subscription?.trialDaysRemaining || 0,
+        daysRemaining: subscription?.daysRemaining ?? subscription?.trialDaysRemaining ?? 0,
+        plan: subscription?.plan || 'basic',
+        planName: subscription?.planName || 'Basic Plan',
+        expiresAt: subscription?.expiresAt || null,
+        history: Array.isArray(subscription?.history) ? subscription.history : [],
         limits: subscription?.limits || { maxAccounts: 1, maxLoans: 1, maxSubscriptions: 2 },
         loading,
         isUpgradeModalOpen,

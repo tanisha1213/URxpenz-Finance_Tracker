@@ -91,14 +91,33 @@ export const getUserSubscription = (user) => {
   const isPro = hasActivePaidPlan || isTrialActive;
   const tier = hasActivePaidPlan ? (effectiveSubscriptionTier || 'pro') : (isTrialActive ? 'trial' : 'basic');
 
+  const planId = effectiveSubscriptionPlan || (isTrialActive ? (defaultTrialDays === 70 ? '70_day_trial' : '60_day_trial') : 'basic');
+  const planMeta = SUBSCRIPTION_PLANS[planId];
+  const planName = hasActivePaidPlan
+    ? (planMeta?.name || 'Pro Plan')
+    : isTrialActive
+      ? `${defaultTrialDays}-Day Free Trial`
+      : 'Basic Plan';
+
+  const daysRemaining = hasActivePaidPlan
+    ? Math.max(0, Math.ceil((new Date(effectiveSubscriptionExpiresAt).getTime() - now.getTime()) / (1000 * 60 * 60 * 24)))
+    : trialDaysRemaining;
+
+  const history = Array.isArray(user.subscriptionHistory) && user.subscriptionHistory.length > 0
+    ? user.subscriptionHistory
+    : (Array.isArray(stored?.subscriptionHistory) ? stored.subscriptionHistory : []);
+
   return {
     tier, // 'trial' | 'pro' | 'basic'
     isPro,
     isTrial: isTrialActive,
     trialDaysRemaining,
+    daysRemaining,
     trialEndDate: trialEnd.toISOString(),
-    plan: effectiveSubscriptionPlan || (isTrialActive ? '60_day_trial' : 'basic'),
+    plan: planId,
+    planName,
     expiresAt: hasActivePaidPlan ? effectiveSubscriptionExpiresAt : (isTrialActive ? trialEnd.toISOString() : null),
+    history,
     limits: isPro ? { maxAccounts: 9999, maxLoans: 9999, maxSubscriptions: 9999 } : BASIC_TIER_LIMITS
   };
 };

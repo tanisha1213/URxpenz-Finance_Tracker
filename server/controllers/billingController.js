@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import User from '../models/User.js';
 import { getUserSubscription, SUBSCRIPTION_PLANS, BASIC_TIER_LIMITS } from '../utils/subscriptionHelper.js';
-import { saveStoredSubscription } from '../utils/subscriptionStore.js';
+import { getStoredSubscription, saveStoredSubscription } from '../utils/subscriptionStore.js';
 import { getUserReferralData, consumeReferralDiscountAsync } from '../utils/referralStore.js';
 import { supabase } from '../config/supabase.js';
 
@@ -190,32 +190,18 @@ export const verifyRazorpayPayment = async (req, res) => {
     }
     const newExpiresAt = new Date(baseDate.getTime() + plan.durationDays * 24 * 60 * 60 * 1000);
 
-    // Save to fallback store
-    saveStoredSubscription(req.userId, {
-      subscriptionTier: 'pro',
-      subscriptionPlan: plan.id,
-      subscriptionExpiresAt: newExpiresAt.toISOString()
+    const referralBefore = getUserReferralData(req.userId, user.name, user.email, user);
+    const discountPercent = referralBefore?.discountPercent || 0;
+    const discountAmount = discountPercent > 0 ? Math.round((plan.price * discountPercent) / 100) : 0;
+    const amountPaid = Math.max(1, plan.price - discountAmount);
+
+    const subscription = await activateProSubscription(req.userId, plan.id, newExpiresAt, {
+      transactionId: razorpay_payment_id,
+      gateway: 'Razorpay',
+      amountPaid,
+      discountPercent
     });
 
-    // Attempt to update Supabase
-    try {
-      await supabase
-        .from('users')
-        .update({
-          subscriptionTier: 'pro',
-          subscriptionPlan: plan.id,
-          subscriptionExpiresAt: newExpiresAt.toISOString()
-        })
-        .eq('id', req.userId);
-    } catch (e) {
-      // Ignored if column missing
-    }
-
-    user.subscriptionTier = 'pro';
-    user.subscriptionPlan = plan.id;
-    user.subscriptionExpiresAt = newExpiresAt.toISOString();
-
-    const subscription = getUserSubscription(user);
     // Consume one-time referral discount upon purchase
     await consumeReferralDiscountAsync(req.userId);
     const updatedUser = await User.findById(req.userId);
@@ -246,7 +232,7 @@ export const subscribePlan = async (req, res) => {
   });
 };
 
-const activateProSubscription = async (reqUserId, planId, expiresAtDate) => {
+const activateProSubscription = async (reqUserId, planId, expiresAtDate, meta = {}) => {
   const user = await User.findById(reqUserId);
   if (!user) {
     const err = new Error('User not found');
@@ -255,11 +241,35 @@ const activateProSubscription = async (reqUserId, planId, expiresAtDate) => {
   }
 
   const expiresIso = expiresAtDate.toISOString();
+  const planMeta = SUBSCRIPTION_PLANS[planId];
+  const storedPrev = getStoredSubscription(reqUserId);
+  const existingHistory = Array.isArray(user.subscriptionHistory) && user.subscriptionHistory.length > 0
+    ? user.subscriptionHistory
+    : (Array.isArray(storedPrev?.subscriptionHistory) ? storedPrev.subscriptionHistory : []);
+
+  const entryId = meta.transactionId || `${planId}_${expiresIso}`;
+  const alreadyLogged = existingHistory.some((h) => h.id === entryId);
+  const nextHistory = alreadyLogged
+    ? existingHistory
+    : [
+        {
+          id: entryId,
+          planId,
+          planName: planMeta?.name || planId,
+          amountPaid: meta.amountPaid ?? planMeta?.price ?? null,
+          discountPercent: meta.discountPercent || 0,
+          gateway: meta.gateway || 'Verified Purchase',
+          purchasedAt: new Date().toISOString(),
+          expiresAt: expiresIso
+        },
+        ...existingHistory
+      ].slice(0, 25);
 
   saveStoredSubscription(reqUserId, {
     subscriptionTier: 'pro',
     subscriptionPlan: planId,
-    subscriptionExpiresAt: expiresIso
+    subscriptionExpiresAt: expiresIso,
+    subscriptionHistory: nextHistory
   });
 
   try {
@@ -275,9 +285,20 @@ const activateProSubscription = async (reqUserId, planId, expiresAtDate) => {
     // Ignored if column missing
   }
 
+  // Update history separately so missing subscriptionHistory column never blocks Pro activation
+  try {
+    await supabase
+      .from('users')
+      .update({ subscriptionHistory: nextHistory })
+      .eq('id', reqUserId);
+  } catch (e) {
+    // Ignored if column missing
+  }
+
   user.subscriptionTier = 'pro';
   user.subscriptionPlan = planId;
   user.subscriptionExpiresAt = expiresIso;
+  user.subscriptionHistory = nextHistory;
 
   return getUserSubscription(user);
 };
@@ -333,7 +354,7 @@ const getGooglePlayAccessToken = async () => {
  */
 export const verifyGooglePlayPurchase = async (req, res) => {
   try {
-    const { planId, productId, purchaseToken, packageName, appliedOfferId } = req.body;
+    const { planId, productId, purchaseToken, packageName, appliedOfferId, orderId } = req.body;
     const plan = SUBSCRIPTION_PLANS[planId];
 
     if (!plan || !purchaseToken) {
@@ -383,9 +404,21 @@ export const verifyGooglePlayPurchase = async (req, res) => {
       });
     }
 
-    const subscription = await activateProSubscription(req.userId, plan.id, expiryTime);
     const playOfferId = lineItem?.offerDetails?.offerId || appliedOfferId || null;
-    if (playOfferId && String(playOfferId).toLowerCase().startsWith('referral-')) {
+    const usedReferralOffer = !!(playOfferId && String(playOfferId).toLowerCase().startsWith('referral-'));
+    const preUser = await User.findById(req.userId);
+    const referralBefore = getUserReferralData(req.userId, preUser?.name, preUser?.email, preUser);
+    const appliedDiscount = usedReferralOffer ? (referralBefore?.discountPercent || 0) : 0;
+    const discountAmount = appliedDiscount > 0 ? Math.round((plan.price * appliedDiscount) / 100) : 0;
+    const amountPaid = Math.max(1, plan.price - discountAmount);
+
+    const subscription = await activateProSubscription(req.userId, plan.id, expiryTime, {
+      transactionId: subData.latestOrderId || orderId || `GPA_${purchaseToken.slice(-10)}`,
+      gateway: 'Google Play Billing',
+      amountPaid,
+      discountPercent: appliedDiscount
+    });
+    if (usedReferralOffer) {
       await consumeReferralDiscountAsync(req.userId);
     }
 
