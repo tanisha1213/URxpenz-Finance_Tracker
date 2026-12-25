@@ -20,6 +20,24 @@ import {
   recordReferralSignupAsync,
   syncUserReferralCodeToDb
 } from '../utils/referralStore.js';
+import { supabase } from '../config/supabase.js';
+import { SupabaseDocument, mapDoc } from '../models/adapter.js';
+
+const findUserByEmail = async (normalizedEmail) => {
+  if (!normalizedEmail) return null;
+  let user = await User.findOne({ email: normalizedEmail }).select('+password');
+  if (!user) {
+    const { data, error } = await supabase
+      .from('users')
+      .select('*')
+      .ilike('email', normalizedEmail)
+      .limit(1);
+    if (!error && data && data.length > 0) {
+      user = new SupabaseDocument('users', mapDoc(data[0]));
+    }
+  }
+  return user;
+};
 
 const generateToken = (id) => {
   const secret = process.env.JWT_SECRET || 'xpenz_default_jwt_secret_key_2026';
@@ -157,7 +175,7 @@ export const login = async (req, res) => {
 
     let user;
     try {
-      user = await User.findOne({ email: normalizedEmail }).select('+password');
+      user = await findUserByEmail(normalizedEmail);
     } catch (dbErr) {
       console.error('Database query error in login:', dbErr.message);
       return res.status(503).json({
@@ -322,7 +340,7 @@ export const forgotPassword = async (req, res) => {
       });
     }
 
-    const user = await User.findOne({ email: normalizedEmail });
+    const user = await findUserByEmail(normalizedEmail);
     if (!user) {
       return res.status(404).json({
         success: false,

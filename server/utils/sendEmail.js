@@ -83,10 +83,11 @@ export const sendEmail = async ({ to, subject, html, text }) => {
     throw error;
   }
 
-  const fromAddress = process.env.EMAIL_FROM || `"URxpenz Finance" <${process.env.EMAIL_USER}>`;
+  const fromAddress = process.env.EMAIL_FROM || `"URxpenz Support" <${process.env.EMAIL_USER}>`;
 
   const info = await transporter.sendMail({
     from: fromAddress,
+    replyTo: process.env.EMAIL_USER,
     to,
     subject,
     text,
@@ -103,9 +104,9 @@ export const sendEmail = async ({ to, subject, html, text }) => {
  * @param {string} resetUrl - Frontend reset URL with token
  */
 export const sendPasswordResetEmail = async (to, name, resetUrl) => {
-  const subject = '🔐 Reset Your URxpenz Password';
+  const subject = 'Reset Your URxpenz Password';
 
-  const plainText = `Hi ${name || 'there'},\n\nYou requested a password reset for your URxpenz Finance account.\n\nPlease click the following link or copy it into your browser to reset your password:\n${resetUrl}\n\nThis link will expire in 10 minutes.\nIf you did not request this, you can safely ignore this email.\n\n— The URxpenz Team`;
+  const plainText = `Hi ${name || 'there'},\n\nYou requested a password reset for your URxpenz Finance account.\n\nPlease click the following link or copy it into your browser to reset your password:\n${resetUrl}\n\nThis link will expire in 15 minutes.\nIf you did not request this, you can safely ignore this email.\n\n— The URxpenz Team`;
 
   const html = `
 <!DOCTYPE html>
@@ -238,7 +239,7 @@ export const sendPasswordResetEmail = async (to, name, resetUrl) => {
         </div>
 
         <div class="info-card">
-          ⏱️ <strong>Security Notice:</strong> This reset link will automatically expire in <strong>10 minutes</strong>. If you did not request a password reset, please ignore this email or review your account security. Your current password remains completely unchanged.
+          <strong>Security Notice:</strong> This reset link will automatically expire in <strong>15 minutes</strong>. If you did not request a password reset, please ignore this email or review your account security. Your current password remains completely unchanged.
         </div>
 
         <div class="link-fallback">
